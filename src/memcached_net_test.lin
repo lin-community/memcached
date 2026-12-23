@@ -420,7 +420,7 @@ fun MockListen(t: ^testing.Test) -> net.TcpListener {
 		.Some(a) => a
 		.None => {
 			t.Assert(false, "parse loopback failed")
-			net.IpAddr.V4(127u8, 0u8, 0u8, 1u8)
+			net.IpAddr.LocalhostV4()
 		}
 	}
 	let addr = net.SocketAddr.New(ip, 0u16)
