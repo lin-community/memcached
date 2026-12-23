@@ -1,0 +1,158 @@
+//! Benchmarks for Memcached ASCII text and binary protocol encoders/decoders.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun BenchSampleValues() -> List[List[U8]] {
+	let vals: List[List[U8]] = []
+	var s: I64 = 0
+	for s < 4 {
+		let buf = List[U8].WithCapacity(256)
+		var i: I64 = 0
+		for i < 256 {
+			buf.Push(((i * 13 + s * 29) % 90 + 33) as U8)
+			i += 1
+		}
+		vals.Push(buf)
+		s += 1
+	}
+	vals
+}
+
+fun BenchSampleKeys() -> List[String] {
+	["session:user:1001", "cache:item:2048", "feed:home:v3:42", "metrics:edge:99"]
+}
+
+@Bench
+fun BenchEncodeTextSet(b: ^testing.Bench) {
+	let keys = BenchSampleKeys()
+	let vals = BenchSampleValues()
+	let limits = MemcachedLimits.Default()
+	let dst = List[U8].WithCapacity(512)
+	let tick = box 0
+	let sink = box 0
+	b.SetBytes(256)
+	b.Iter(() => {
+		let idx = *tick % 4
+		*tick = *tick + 1
+		dst.Clear()
+		match EncodeTextStoreInto(dst, b"set", keys[idx], vals[idx].AsSlice(), 42u32, 300, limits) {
+			.Ok(_) => {
+				*sink = *sink + dst.Len()
+			}
+			.Err(_) => {
+				*sink = *sink - 1
+			}
+		}
+	})
+	b.Keep(*sink)
+}
+
+@Bench
+fun BenchDecodeTextValue(b: ^testing.Bench) {
+	let keys = BenchSampleKeys()
+	let vals = BenchSampleValues()
+	let limits = MemcachedLimits.Default()
+	let frames: List[List[U8]] = []
+	var s: I64 = 0
+	for s < 4 {
+		let f = List[U8].WithCapacity(320)
+		f.AppendSlice(b"VALUE ")
+		f.AppendSlice(keys[s].Bytes())
+		f.AppendSlice(b" 42 256 987654\r\n")
+		f.AppendSlice(vals[s].AsSlice())
+		f.AppendSlice(b"\r\nEND\r\n")
+		frames.Push(f)
+		s += 1
+	}
+	let tick = box 0
+	let sink = box 0
+	b.SetBytes(256)
+	b.Iter(() => {
+		let idx = *tick % 4
+		*tick = *tick + 1
+		match DecodeTextGet(frames[idx].AsSlice(), limits) {
+			.Ok(opt) => match opt {
+				.Some(res) => match res.item {
+					.Some(item) => {
+						*sink = *sink + item.value.Len() + item.flags as I64
+					}
+					.None => {
+						*sink = *sink - 1
+					}
+				}
+				.None => {
+					*sink = *sink - 1
+				}
+			}
+			.Err(_) => {
+				*sink = *sink - 1
+			}
+		}
+	})
+	b.Keep(*sink)
+}
+
+@Bench
+fun BenchEncodeBinarySet(b: ^testing.Bench) {
+	let keys = BenchSampleKeys()
+	let vals = BenchSampleValues()
+	let limits = MemcachedLimits.Default()
+	let dst = List[U8].WithCapacity(512)
+	let tick = box 0
+	let sink = box 0
+	b.SetBytes(256)
+	b.Iter(() => {
+		let idx = *tick % 4
+		*tick = *tick + 1
+		dst.Clear()
+		match EncodeBinaryStoreInto(dst, BIN_OP_SET, keys[idx], vals[idx].AsSlice(), 42u32, 300, (idx + 1) as U32, 0u64, limits) {
+			.Ok(_) => {
+				*sink = *sink + dst.Len()
+			}
+			.Err(_) => {
+				*sink = *sink - 1
+			}
+		}
+	})
+	b.Keep(*sink)
+}
+
+@Bench
+fun BenchDecodeBinaryGet(b: ^testing.Bench) {
+	let keys = BenchSampleKeys()
+	let vals = BenchSampleValues()
+	let limits = MemcachedLimits.Default()
+	let frames: List[List[U8]] = []
+	var s: I64 = 0
+	for s < 4 {
+		let f = List[U8].WithCapacity(320)
+		let extras: List[U8] = []
+		AppendU32BE(extras, 42u32)
+		_ = EncodeBinaryFrameInto(f, BIN_MAGIC_RES, BIN_OP_GET, BIN_STATUS_OK, extras.AsSlice(), keys[s].Bytes(), vals[s].AsSlice(), (s + 1) as U32, 987654u64)
+		frames.Push(f)
+		s += 1
+	}
+	let tick = box 0
+	let sink = box 0
+	b.SetBytes(256)
+	b.Iter(() => {
+		let idx = *tick % 4
+		*tick = *tick + 1
+		match DecodeBinaryGetResponse(frames[idx].AsSlice(), keys[idx], (idx + 1) as U32, limits) {
+			.Ok(opt) => match opt {
+				.Some(res) => {
+					*sink = *sink + res.item.value.Len() + res.item.flags as I64
+				}
+				.None => {
+					*sink = *sink - 1
+				}
+			}
+			.Err(_) => {
+				*sink = *sink - 1
+			}
+		}
+	})
+	b.Keep(*sink)
+}

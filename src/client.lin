@@ -1,0 +1,472 @@
+//! TCP Memcached client supporting both ASCII text and binary protocols over `std.net`.
+
+@file:When(BuildTarget.HAS_NET)
+
+import std.io
+import std.net
+import std.time
+
+const READ_CHUNK_SIZE: I64 = 4096
+
+struct HostPort {
+	host: String
+	port: U16
+}
+
+fun ParseHostPort(addr: String) -> HostPort ! MemcachedError {
+	let b = addr.Bytes()
+	if b.Len() == 0 { return .Err(MemcachedError.Protocol("empty server address")) }
+	var hostSlice = b
+	var portSlice = b[0..0]
+	if b[0] == b'[' {
+		// Bracketed IPv6 literal: [::1]:11211
+		var closeIdx: I64 = -1
+		var i: I64 = 1
+		for i < b.Len() {
+			if b[i] == b']' {
+				closeIdx = i
+				break
+			}
+			i += 1
+		}
+		if closeIdx <= 1 || closeIdx + 2 >= b.Len() || b[closeIdx + 1] != b':' {
+			return .Err(MemcachedError.Protocol("invalid IPv6 address format"))
+		}
+		hostSlice = b[1..closeIdx]
+		portSlice = b[closeIdx + 2..b.Len()]
+	} else {
+		var colonIdx: I64 = -1
+		var i: I64 = 0
+		for i < b.Len() {
+			if b[i] == b':' {
+				colonIdx = i
+			}
+			i += 1
+		}
+		if colonIdx <= 0 || colonIdx + 1 >= b.Len() {
+			return .Err(MemcachedError.Protocol("address must be host:port"))
+		}
+		hostSlice = b[0..colonIdx]
+		portSlice = b[colonIdx + 1..b.Len()]
+	}
+	let portU64 = match ParseU64AsciiStrict(portSlice) {
+		.Some(v) => v
+		.None => return .Err(MemcachedError.Protocol("invalid port number"))
+	}
+	if portU64 == 0u64 || portU64 > 65535u64 {
+		return .Err(MemcachedError.Protocol("port must be in 1..65535"))
+	}
+	.Ok(HostPort{ host: String.FromBytes(hostSlice); port: portU64 as U16 })
+}
+
+fun MapIoError(prefix: String, err: io.IoError) -> MemcachedError {
+	match err.kind {
+		.TimedOut => MemcachedError.Timeout(prefix + ": " + err.ToString())
+		.WouldBlock => MemcachedError.Timeout(prefix + ": " + err.ToString())
+		_ => MemcachedError.Io(prefix + ": " + err.ToString())
+	}
+}
+
+pub struct MemcachedClient {
+	stream: net.TcpStream
+	proto: MemcachedProtocol
+	limits: MemcachedLimits
+	recvBuf: List[U8]
+	readChunk: List[U8]
+	sendBuf: List[U8]
+	nextOpaque: U32
+	closed: Bool
+}
+
+/// Connects to a Memcached server at `addr` (`host:port` or `[ipv6]:port`).
+pub fun Connect(addr: String, proto: MemcachedProtocol, limits: MemcachedLimits) -> MemcachedClient ! MemcachedError {
+	try limits.Validate()
+	let hp = try ParseHostPort(addr)
+	let addrs = match net.Resolve(hp.host) {
+		.Ok(list) => list
+		.Err(e) => return .Err(MapIoError("resolve failed", e))
+	}
+	if addrs.Len() == 0 {
+		return .Err(MemcachedError.Io("resolve returned no addresses"))
+	}
+	let connectTimeout = if limits.ioTimeoutMs > 0 { time.Duration.FromMillis(limits.ioTimeoutMs) } else { time.Duration.FromMillis(DEFAULT_IO_TIMEOUT_MS) }
+	let opts = net.ConnectOptions{ timeout: connectTimeout; noDelay: true; keepAlive: false }
+	var lastErr = MemcachedError.Io("connect failed")
+	for ip in addrs {
+		let sa = net.SocketAddr.New(ip, hp.port)
+		match net.TcpStream.ConnectWith(sa, opts) {
+			.Ok(s) => {
+				var tcp = s
+				if limits.ioTimeoutMs > 0 {
+					let d = time.Duration.FromMillis(limits.ioTimeoutMs)
+					tcp.SetReadTimeout(d)
+					tcp.SetWriteTimeout(d)
+				}
+				return .Ok(MemcachedClient{
+					stream: tcp
+					proto: proto
+					limits: limits
+					recvBuf: List[U8].WithCapacity(4096)
+					readChunk: List[U8].WithCapacity(READ_CHUNK_SIZE)
+					sendBuf: List[U8].WithCapacity(1024)
+					nextOpaque: 1u32
+					closed: false
+				})
+			}
+			.Err(e) => {
+				lastErr = MapIoError("connect failed", e)
+			}
+		}
+	}
+	.Err(lastErr)
+}
+
+def MemcachedClient {
+	/// Connects using an already-established `net.TcpStream`.
+	pub fun FromStream(stream: net.TcpStream, proto: MemcachedProtocol, limits: MemcachedLimits) -> MemcachedClient ! MemcachedError {
+		try limits.Validate()
+		.Ok(MemcachedClient{
+			stream: stream
+			proto: proto
+			limits: limits
+			recvBuf: List[U8].WithCapacity(4096)
+			readChunk: List[U8].WithCapacity(READ_CHUNK_SIZE)
+			sendBuf: List[U8].WithCapacity(1024)
+			nextOpaque: 1u32
+			closed: false
+		})
+	}
+
+	fun AllocOpaque(var self) -> U32 {
+		let op = self.nextOpaque
+		self.nextOpaque = op + 1u32
+		if self.nextOpaque == 0u32 {
+			self.nextOpaque = 1u32
+		}
+		op
+	}
+
+	fun WriteAll(var self, data: Slice[U8]) -> Unit ! MemcachedError {
+		if self.closed { return .Err(MemcachedError.Io("client is closed")) }
+		var off: I64 = 0
+		for off < data.Len() {
+			match self.stream.Write(data[off..data.Len()]) {
+				.Ok(n) => {
+					if n <= 0 { return .Err(MemcachedError.Io("short zero write to server")) }
+					off += n
+				}
+				.Err(e) => return .Err(MapIoError("write failed", e))
+			}
+		}
+		.Ok(.())
+	}
+
+	fun ReadMore(var self) -> Unit ! MemcachedError {
+		if self.closed { return .Err(MemcachedError.Io("client is closed")) }
+		// C5: always Clear() reusable buffer before std.net Read().
+		self.readChunk.Clear()
+		match self.stream.Read(self.readChunk, READ_CHUNK_SIZE) {
+			.Ok(n) => {
+				if n == 0 { return .Err(MemcachedError.Io("connection closed by peer")) }
+				// Guard unbounded receive buffer growth from runaway peers.
+				let maxRecv = self.limits.maxValueBytes + 4096
+				if self.recvBuf.Len() + self.readChunk.Len() > maxRecv {
+					return .Err(MemcachedError.LimitExceeded("response buffer exceeds limit"))
+				}
+				self.recvBuf.AppendSlice(self.readChunk.AsSlice())
+				.Ok(.())
+			}
+			.Err(e) => .Err(MapIoError("read failed", e))
+		}
+	}
+
+	fun Store(var self, textCmd: Slice[U8], binOp: U8, key: String, val: Slice[U8], flags: U32, ttlSec: I64) -> Unit ! MemcachedError {
+		if self.closed { return .Err(MemcachedError.Io("client is closed")) }
+		match self.proto {
+			.Text => {
+				self.sendBuf.Clear()
+				try EncodeTextStoreInto(self.sendBuf, textCmd, key, val, flags, ttlSec, self.limits)
+				try self.WriteAll(self.sendBuf.AsSlice())
+				for true {
+					let resOpt = try DecodeTextStore(self.recvBuf.AsSlice())
+					if let .Some(res) = resOpt {
+						ConsumeBufferPrefix(self.recvBuf, res.consumed)
+						match res.status {
+							.Stored => return .Ok(.())
+							.NotStored => return .Err(MemcachedError.NotStored("item was not stored"))
+							.Exists => return .Err(MemcachedError.Exists("item already exists"))
+							.NotFound => return .Err(MemcachedError.NotFound("item not found"))
+						}
+					}
+					try self.ReadMore()
+				}
+				.Err(MemcachedError.Protocol("unreachable"))
+			}
+			.Binary => {
+				let op = self.AllocOpaque()
+				self.sendBuf.Clear()
+				try EncodeBinaryStoreInto(self.sendBuf, binOp, key, val, flags, ttlSec, op, 0u64, self.limits)
+				try self.WriteAll(self.sendBuf.AsSlice())
+				for true {
+					let frameOpt = try DecodeBinaryFrame(self.recvBuf.AsSlice(), BIN_MAGIC_RES, self.limits)
+					if let .Some(frame) = frameOpt {
+						ConsumeBufferPrefix(self.recvBuf, frame.consumed)
+						if frame.header.opcode != binOp {
+							return .Err(MemcachedError.Protocol("unexpected binary opcode in response"))
+						}
+						if frame.header.opaque != op {
+							return .Err(MemcachedError.Protocol("mismatched binary opaque in response"))
+						}
+						if frame.header.vbucketOrStatus != BIN_STATUS_OK {
+							return .Err(BinaryStatusToError(frame.header.vbucketOrStatus, String.FromBytes(frame.value.AsSlice())))
+						}
+						return .Ok(.())
+					}
+					try self.ReadMore()
+				}
+				.Err(MemcachedError.Protocol("unreachable"))
+			}
+		}
+	}
+
+	/// Retrieves a stored item by key. Returns `.NotFound` when the key does not exist.
+	pub fun Get(var self, key: String) -> MemcachedItem ! MemcachedError {
+		if self.closed { return .Err(MemcachedError.Io("client is closed")) }
+		match self.proto {
+			.Text => {
+				self.sendBuf.Clear()
+				try EncodeTextGetInto(self.sendBuf, key)
+				try self.WriteAll(self.sendBuf.AsSlice())
+				for true {
+					let resOpt = try DecodeTextGet(self.recvBuf.AsSlice(), self.limits)
+					if let .Some(res) = resOpt {
+						ConsumeBufferPrefix(self.recvBuf, res.consumed)
+						match res.item {
+							.Some(item) => return .Ok(item)
+							.None => return .Err(MemcachedError.NotFound("key not found"))
+						}
+					}
+					try self.ReadMore()
+				}
+				.Err(MemcachedError.Protocol("unreachable"))
+			}
+			.Binary => {
+				let op = self.AllocOpaque()
+				let req = try EncodeBinaryGet(key, op)
+				try self.WriteAll(req.AsSlice())
+				for true {
+					let frameOpt = try DecodeBinaryFrame(self.recvBuf.AsSlice(), BIN_MAGIC_RES, self.limits)
+					if let .Some(frame) = frameOpt {
+						ConsumeBufferPrefix(self.recvBuf, frame.consumed)
+						if frame.header.opcode != BIN_OP_GET {
+							return .Err(MemcachedError.Protocol("unexpected binary opcode in GET response"))
+						}
+						if frame.header.opaque != op {
+							return .Err(MemcachedError.Protocol("mismatched binary opaque in GET response"))
+						}
+						if frame.header.vbucketOrStatus != BIN_STATUS_OK {
+							return .Err(BinaryStatusToError(frame.header.vbucketOrStatus, String.FromBytes(frame.value.AsSlice())))
+						}
+						if frame.extras.Len() != 4 {
+							return .Err(MemcachedError.Protocol("binary GET response must carry 4-byte flags extra"))
+						}
+						let flags = ReadU32BE(frame.extras.AsSlice(), 0)
+						let keyStr = if frame.key.Len() > 0 { String.FromBytes(frame.key.AsSlice()) } else { key }
+						return .Ok(MemcachedItem{
+							key: keyStr
+							value: frame.value
+							flags: flags
+							cas: frame.header.cas
+						})
+					}
+					try self.ReadMore()
+				}
+				.Err(MemcachedError.Protocol("unreachable"))
+			}
+		}
+	}
+
+	/// Stores `val` under `key` unconditionally with `flags` and expiration `ttlSec`.
+	pub fun Set(var self, key: String, val: Slice[U8], flags: U32, ttlSec: I64) -> Unit ! MemcachedError {
+		self.Store(b"set", BIN_OP_SET, key, val, flags, ttlSec)
+	}
+
+	/// Stores `val` only if `key` does not already exist.
+	pub fun Add(var self, key: String, val: Slice[U8], flags: U32, ttlSec: I64) -> Unit ! MemcachedError {
+		self.Store(b"add", BIN_OP_ADD, key, val, flags, ttlSec)
+	}
+
+	/// Stores `val` only if `key` already exists.
+	pub fun Replace(var self, key: String, val: Slice[U8], flags: U32, ttlSec: I64) -> Unit ! MemcachedError {
+		self.Store(b"replace", BIN_OP_REPLACE, key, val, flags, ttlSec)
+	}
+
+	/// Deletes `key`. Returns `.NotFound` if the key does not exist.
+	pub fun Delete(var self, key: String) -> Unit ! MemcachedError {
+		if self.closed { return .Err(MemcachedError.Io("client is closed")) }
+		match self.proto {
+			.Text => {
+				let req = try EncodeTextDelete(key)
+				try self.WriteAll(req.AsSlice())
+				for true {
+					let resOpt = try DecodeTextDelete(self.recvBuf.AsSlice())
+					if let .Some(res) = resOpt {
+						ConsumeBufferPrefix(self.recvBuf, res.consumed)
+						match res.status {
+							.Stored => return .Ok(.())
+							_ => return .Err(MemcachedError.NotFound("key not found"))
+						}
+					}
+					try self.ReadMore()
+				}
+				.Err(MemcachedError.Protocol("unreachable"))
+			}
+			.Binary => {
+				let op = self.AllocOpaque()
+				let req = try EncodeBinaryDelete(key, op)
+				try self.WriteAll(req.AsSlice())
+				for true {
+					let frameOpt = try DecodeBinaryFrame(self.recvBuf.AsSlice(), BIN_MAGIC_RES, self.limits)
+					if let .Some(frame) = frameOpt {
+						ConsumeBufferPrefix(self.recvBuf, frame.consumed)
+						if frame.header.opcode != BIN_OP_DELETE {
+							return .Err(MemcachedError.Protocol("unexpected binary opcode in response"))
+						}
+						if frame.header.opaque != op {
+							return .Err(MemcachedError.Protocol("mismatched binary opaque in response"))
+						}
+						if frame.header.vbucketOrStatus != BIN_STATUS_OK {
+							return .Err(BinaryStatusToError(frame.header.vbucketOrStatus, String.FromBytes(frame.value.AsSlice())))
+						}
+						return .Ok(.())
+					}
+					try self.ReadMore()
+				}
+				.Err(MemcachedError.Protocol("unreachable"))
+			}
+		}
+	}
+
+	fun CounterOp(var self, isIncr: Bool, key: String, delta: U64) -> U64 ! MemcachedError {
+		if self.closed { return .Err(MemcachedError.Io("client is closed")) }
+		match self.proto {
+			.Text => {
+				let req = if isIncr { try EncodeTextIncr(key, delta) } else { try EncodeTextDecr(key, delta) }
+				try self.WriteAll(req.AsSlice())
+				for true {
+					let resOpt = try DecodeTextCounterOrMiss(self.recvBuf.AsSlice())
+					if let .Some(res) = resOpt {
+						ConsumeBufferPrefix(self.recvBuf, res.consumed)
+						if !res.found { return .Err(MemcachedError.NotFound("key not found")) }
+						return .Ok(res.value)
+					}
+					try self.ReadMore()
+				}
+				.Err(MemcachedError.Protocol("unreachable"))
+			}
+			.Binary => {
+				let op = self.AllocOpaque()
+				let opcode = if isIncr { BIN_OP_INCREMENT } else { BIN_OP_DECREMENT }
+				let req = try EncodeBinaryCounter(opcode, key, delta, 0u64, BIN_EXP_NO_CREATE, op)
+				try self.WriteAll(req.AsSlice())
+				for true {
+					let frameOpt = try DecodeBinaryFrame(self.recvBuf.AsSlice(), BIN_MAGIC_RES, self.limits)
+					if let .Some(frame) = frameOpt {
+						ConsumeBufferPrefix(self.recvBuf, frame.consumed)
+						if frame.header.opcode != opcode {
+							return .Err(MemcachedError.Protocol("unexpected binary opcode in counter response"))
+						}
+						if frame.header.opaque != op {
+							return .Err(MemcachedError.Protocol("mismatched binary opaque in counter response"))
+						}
+						if frame.header.vbucketOrStatus != BIN_STATUS_OK {
+							return .Err(BinaryStatusToError(frame.header.vbucketOrStatus, String.FromBytes(frame.value.AsSlice())))
+						}
+						if frame.value.Len() != 8 {
+							return .Err(MemcachedError.Protocol("binary counter response must carry 8-byte value"))
+						}
+						return .Ok(ReadU64BE(frame.value.AsSlice(), 0))
+					}
+					try self.ReadMore()
+				}
+				.Err(MemcachedError.Protocol("unreachable"))
+			}
+		}
+	}
+
+	/// Atomically increments a numeric key by `delta`.
+	pub fun Incr(var self, key: String, delta: U64) -> U64 ! MemcachedError {
+		self.CounterOp(true, key, delta)
+	}
+
+	/// Atomically decrements a numeric key by `delta` (clamped at 0).
+	pub fun Decr(var self, key: String, delta: U64) -> U64 ! MemcachedError {
+		self.CounterOp(false, key, delta)
+	}
+
+	/// Invalidates all existing items on the server.
+	pub fun FlushAll(var self) -> Unit ! MemcachedError {
+		if self.closed { return .Err(MemcachedError.Io("client is closed")) }
+		match self.proto {
+			.Text => {
+				let req = EncodeTextFlushAll()
+				try self.WriteAll(req.AsSlice())
+				for true {
+					let resOpt = try DecodeTextFlushAll(self.recvBuf.AsSlice())
+					if let .Some(consumed) = resOpt {
+						ConsumeBufferPrefix(self.recvBuf, consumed)
+						return .Ok(.())
+					}
+					try self.ReadMore()
+				}
+				.Err(MemcachedError.Protocol("unreachable"))
+			}
+			.Binary => {
+				let op = self.AllocOpaque()
+				let req = EncodeBinaryFlushAll(0u32, op)
+				try self.WriteAll(req.AsSlice())
+				for true {
+					let frameOpt = try DecodeBinaryFrame(self.recvBuf.AsSlice(), BIN_MAGIC_RES, self.limits)
+					if let .Some(frame) = frameOpt {
+						ConsumeBufferPrefix(self.recvBuf, frame.consumed)
+						if frame.header.opcode != BIN_OP_FLUSH {
+							return .Err(MemcachedError.Protocol("unexpected binary opcode in response"))
+						}
+						if frame.header.opaque != op {
+							return .Err(MemcachedError.Protocol("mismatched binary opaque in response"))
+						}
+						if frame.header.vbucketOrStatus != BIN_STATUS_OK {
+							return .Err(BinaryStatusToError(frame.header.vbucketOrStatus, String.FromBytes(frame.value.AsSlice())))
+						}
+						return .Ok(.())
+					}
+					try self.ReadMore()
+				}
+				.Err(MemcachedError.Protocol("unreachable"))
+			}
+		}
+	}
+
+	/// Sends a `QUIT` command and closes the underlying connection.
+	pub fun Quit(var self) -> Unit ! MemcachedError {
+		if self.closed { return .Ok(.()) }
+		let req = match self.proto {
+			.Text => EncodeTextQuit()
+			.Binary => EncodeBinaryQuit(self.AllocOpaque())
+		}
+		let writeRes = self.WriteAll(req.AsSlice())
+		self.Close()
+		writeRes
+	}
+
+	/// Closes the client connection (idempotent).
+	pub fun Close(var self) {
+		if !self.closed {
+			self.closed = true
+			self.stream.Close()
+			self.recvBuf.Clear()
+			self.readChunk.Clear()
+			self.sendBuf.Clear()
+		}
+	}
+}

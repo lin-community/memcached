@@ -1,0 +1,422 @@
+//! Sans-IO Memcached binary protocol (0x80 request / 0x81 response, 24-byte header) codec.
+
+pub const BIN_MAGIC_REQ: U8 = 0x80u8
+pub const BIN_MAGIC_RES: U8 = 0x81u8
+pub const BIN_HEADER_LEN: I64 = 24
+
+pub const BIN_OP_GET: U8 = 0x00u8
+pub const BIN_OP_SET: U8 = 0x01u8
+pub const BIN_OP_ADD: U8 = 0x02u8
+pub const BIN_OP_REPLACE: U8 = 0x03u8
+pub const BIN_OP_DELETE: U8 = 0x04u8
+pub const BIN_OP_INCREMENT: U8 = 0x05u8
+pub const BIN_OP_DECREMENT: U8 = 0x06u8
+pub const BIN_OP_QUIT: U8 = 0x07u8
+pub const BIN_OP_FLUSH: U8 = 0x08u8
+
+pub const BIN_STATUS_OK: U16 = 0x0000u16
+pub const BIN_STATUS_KEY_NOT_FOUND: U16 = 0x0001u16
+pub const BIN_STATUS_KEY_EXISTS: U16 = 0x0002u16
+pub const BIN_STATUS_VALUE_TOO_LARGE: U16 = 0x0003u16
+pub const BIN_STATUS_INVALID_ARGS: U16 = 0x0004u16
+pub const BIN_STATUS_ITEM_NOT_STORED: U16 = 0x0005u16
+pub const BIN_STATUS_NON_NUMERIC: U16 = 0x0006u16
+
+/// Expiration sentinel instructing binary `incr`/`decr` not to create missing keys.
+pub const BIN_EXP_NO_CREATE: U32 = 0xffffffffu32
+
+pub struct BinaryHeader {
+	pub magic: U8
+	pub opcode: U8
+	pub keyLen: U16
+	pub extrasLen: U8
+	pub dataType: U8 = 0u8
+	pub vbucketOrStatus: U16 = 0u16
+	pub bodyLen: U32
+	pub opaque: U32 = 0u32
+	pub cas: U64 = 0u64
+}
+
+pub struct BinaryFrame {
+	pub header: BinaryHeader
+	pub extras: List[U8]
+	pub key: List[U8]
+	pub value: List[U8]
+	pub consumed: I64
+}
+
+pub struct BinaryGetResult {
+	pub item: MemcachedItem
+	pub consumed: I64
+}
+
+pub struct BinaryCounterResult {
+	pub value: U64
+	pub cas: U64
+	pub consumed: I64
+}
+
+/// Appends a 24-byte Memcached binary protocol header in network byte order.
+pub fun EncodeBinaryHeaderInto(dst: List[U8], hdr: BinaryHeader) {
+	dst.Push(hdr.magic)
+	dst.Push(hdr.opcode)
+	AppendU16BE(dst, hdr.keyLen)
+	dst.Push(hdr.extrasLen)
+	dst.Push(hdr.dataType)
+	AppendU16BE(dst, hdr.vbucketOrStatus)
+	AppendU32BE(dst, hdr.bodyLen)
+	AppendU32BE(dst, hdr.opaque)
+	AppendU64BE(dst, hdr.cas)
+}
+
+/// Encodes a complete binary protocol frame into `dst`.
+pub fun EncodeBinaryFrameInto(dst: List[U8], magic: U8, opcode: U8, statusOrVbucket: U16, extras: Slice[U8], key: Slice[U8], value: Slice[U8], opaque: U32, cas: U64) -> Unit ! MemcachedError {
+	if extras.Len() > 255 {
+		return .Err(MemcachedError.Protocol("binary extras length exceeds 255 bytes"))
+	}
+	if key.Len() > MAX_KEY_BYTES {
+		return .Err(MemcachedError.InvalidKey("key length exceeds 250 bytes"))
+	}
+	let bodyLenI64 = extras.Len() + key.Len() + value.Len()
+	if bodyLenI64 > 4294967295 {
+		return .Err(MemcachedError.LimitExceeded("binary body length exceeds U32 max"))
+	}
+	let hdr = BinaryHeader{
+		magic: magic
+		opcode: opcode
+		keyLen: key.Len() as U16
+		extrasLen: extras.Len() as U8
+		dataType: 0u8
+		vbucketOrStatus: statusOrVbucket
+		bodyLen: bodyLenI64 as U32
+		opaque: opaque
+		cas: cas
+	}
+	EncodeBinaryHeaderInto(dst, hdr)
+	if extras.Len() > 0 {
+		dst.AppendSlice(extras)
+	}
+	if key.Len() > 0 {
+		dst.AppendSlice(key)
+	}
+	if value.Len() > 0 {
+		dst.AppendSlice(value)
+	}
+	.Ok(.())
+}
+
+/// Encodes a binary `GET` request.
+pub fun EncodeBinaryGet(key: String, opaque: U32) -> List[U8] ! MemcachedError {
+	try ValidateKey(key)
+	let dst = List[U8].WithCapacity(BIN_HEADER_LEN + key.Len())
+	try EncodeBinaryFrameInto(dst, BIN_MAGIC_REQ, BIN_OP_GET, 0u16, b"", key.Bytes(), b"", opaque, 0u64)
+	.Ok(dst)
+}
+
+/// Encodes a binary `SET`/`ADD`/`REPLACE` request into `dst`.
+pub fun EncodeBinaryStoreInto(dst: List[U8], opcode: U8, key: String, val: Slice[U8], flags: U32, ttlSec: I64, opaque: U32, cas: U64, limits: MemcachedLimits) -> Unit ! MemcachedError {
+	try ValidateKey(key)
+	try ValidateTtlSec(ttlSec)
+	try ValidateValueLen(val.Len(), limits)
+	let bodyLenI64 = 8 + key.Len() + val.Len()
+	if bodyLenI64 > 4294967295 {
+		return .Err(MemcachedError.LimitExceeded("binary body length exceeds U32 max"))
+	}
+	let hdr = BinaryHeader{
+		magic: BIN_MAGIC_REQ
+		opcode: opcode
+		keyLen: key.Len() as U16
+		extrasLen: 8u8
+		dataType: 0u8
+		vbucketOrStatus: 0u16
+		bodyLen: bodyLenI64 as U32
+		opaque: opaque
+		cas: cas
+	}
+	EncodeBinaryHeaderInto(dst, hdr)
+	AppendU32BE(dst, flags)
+	AppendU32BE(dst, ttlSec as U32)
+	dst.AppendSlice(key.Bytes())
+	if val.Len() > 0 {
+		dst.AppendSlice(val)
+	}
+	.Ok(.())
+}
+
+/// Encodes a binary `SET` request.
+pub fun EncodeBinarySet(key: String, val: Slice[U8], flags: U32, ttlSec: I64, opaque: U32, limits: MemcachedLimits) -> List[U8] ! MemcachedError {
+	try ValidateValueLen(val.Len(), limits)
+	let dst = List[U8].WithCapacity(BIN_HEADER_LEN + 8 + key.Len() + val.Len())
+	try EncodeBinaryStoreInto(dst, BIN_OP_SET, key, val, flags, ttlSec, opaque, 0u64, limits)
+	.Ok(dst)
+}
+
+/// Encodes a binary `ADD` request.
+pub fun EncodeBinaryAdd(key: String, val: Slice[U8], flags: U32, ttlSec: I64, opaque: U32, limits: MemcachedLimits) -> List[U8] ! MemcachedError {
+	try ValidateValueLen(val.Len(), limits)
+	let dst = List[U8].WithCapacity(BIN_HEADER_LEN + 8 + key.Len() + val.Len())
+	try EncodeBinaryStoreInto(dst, BIN_OP_ADD, key, val, flags, ttlSec, opaque, 0u64, limits)
+	.Ok(dst)
+}
+
+/// Encodes a binary `REPLACE` request.
+pub fun EncodeBinaryReplace(key: String, val: Slice[U8], flags: U32, ttlSec: I64, opaque: U32, limits: MemcachedLimits) -> List[U8] ! MemcachedError {
+	try ValidateValueLen(val.Len(), limits)
+	let dst = List[U8].WithCapacity(BIN_HEADER_LEN + 8 + key.Len() + val.Len())
+	try EncodeBinaryStoreInto(dst, BIN_OP_REPLACE, key, val, flags, ttlSec, opaque, 0u64, limits)
+	.Ok(dst)
+}
+
+/// Encodes a binary `DELETE` request.
+pub fun EncodeBinaryDelete(key: String, opaque: U32) -> List[U8] ! MemcachedError {
+	try ValidateKey(key)
+	let dst = List[U8].WithCapacity(BIN_HEADER_LEN + key.Len())
+	try EncodeBinaryFrameInto(dst, BIN_MAGIC_REQ, BIN_OP_DELETE, 0u16, b"", key.Bytes(), b"", opaque, 0u64)
+	.Ok(dst)
+}
+
+/// Encodes a binary `INCREMENT` or `DECREMENT` request (20-byte extras: delta, initial, expiration).
+pub fun EncodeBinaryCounter(opcode: U8, key: String, delta: U64, initial: U64, ttlSec: U32, opaque: U32) -> List[U8] ! MemcachedError {
+	try ValidateKey(key)
+	let dst = List[U8].WithCapacity(BIN_HEADER_LEN + 20 + key.Len())
+	let hdr = BinaryHeader{
+		magic: BIN_MAGIC_REQ
+		opcode: opcode
+		keyLen: key.Len() as U16
+		extrasLen: 20u8
+		dataType: 0u8
+		vbucketOrStatus: 0u16
+		bodyLen: (20 + key.Len()) as U32
+		opaque: opaque
+		cas: 0u64
+	}
+	EncodeBinaryHeaderInto(dst, hdr)
+	AppendU64BE(dst, delta)
+	AppendU64BE(dst, initial)
+	AppendU32BE(dst, ttlSec)
+	dst.AppendSlice(key.Bytes())
+	.Ok(dst)
+}
+
+/// Encodes a binary `FLUSH` request (optional 4-byte expiration extra when `ttlSec > 0`).
+pub fun EncodeBinaryFlushAll(ttlSec: U32, opaque: U32) -> List[U8] {
+	let extrasLen: U8 = if ttlSec > 0u32 { 4u8 } else { 0u8 }
+	let bodyLen = extrasLen as U32
+	let dst = List[U8].WithCapacity(BIN_HEADER_LEN + bodyLen as I64)
+	let hdr = BinaryHeader{
+		magic: BIN_MAGIC_REQ
+		opcode: BIN_OP_FLUSH
+		keyLen: 0u16
+		extrasLen: extrasLen
+		dataType: 0u8
+		vbucketOrStatus: 0u16
+		bodyLen: bodyLen
+		opaque: opaque
+		cas: 0u64
+	}
+	EncodeBinaryHeaderInto(dst, hdr)
+	if ttlSec > 0u32 {
+		AppendU32BE(dst, ttlSec)
+	}
+	dst
+}
+
+/// Encodes a binary `QUIT` request.
+pub fun EncodeBinaryQuit(opaque: U32) -> List[U8] {
+	let dst = List[U8].WithCapacity(BIN_HEADER_LEN)
+	let hdr = BinaryHeader{
+		magic: BIN_MAGIC_REQ
+		opcode: BIN_OP_QUIT
+		keyLen: 0u16
+		extrasLen: 0u8
+		dataType: 0u8
+		vbucketOrStatus: 0u16
+		bodyLen: 0u32
+		opaque: opaque
+		cas: 0u64
+	}
+	EncodeBinaryHeaderInto(dst, hdr)
+	dst
+}
+
+/// Decodes and validates a 24-byte binary protocol header.
+/// Returns `.Ok(.None)` if fewer than 24 bytes are available.
+pub fun DecodeBinaryHeader(buf: Slice[U8], expectMagic: U8) -> ?BinaryHeader ! MemcachedError {
+	if buf.Len() < BIN_HEADER_LEN { return .Ok(.None) }
+	let magic = buf[0]
+	if magic != expectMagic {
+		return .Err(MemcachedError.Protocol("unexpected binary magic byte"))
+	}
+	let opcode = buf[1]
+	let keyLen = ReadU16BE(buf, 2)
+	let extrasLen = buf[4]
+	let dataType = buf[5]
+	if dataType != 0u8 {
+		return .Err(MemcachedError.Protocol("unsupported binary dataType"))
+	}
+	let vbucketOrStatus = ReadU16BE(buf, 6)
+	let bodyLen = ReadU32BE(buf, 8)
+	let opaque = ReadU32BE(buf, 12)
+	let cas = ReadU64BE(buf, 16)
+	let minBody = extrasLen as I64 + keyLen as I64
+	if bodyLen as I64 < minBody {
+		return .Err(MemcachedError.Protocol("binary bodyLen smaller than extrasLen + keyLen"))
+	}
+	if keyLen as I64 > MAX_KEY_BYTES {
+		return .Err(MemcachedError.InvalidKey("binary header keyLen exceeds 250 bytes"))
+	}
+	.Ok(.Some(BinaryHeader{
+		magic: magic
+		opcode: opcode
+		keyLen: keyLen
+		extrasLen: extrasLen
+		dataType: dataType
+		vbucketOrStatus: vbucketOrStatus
+		bodyLen: bodyLen
+		opaque: opaque
+		cas: cas
+	}))
+}
+
+/// Decodes a complete binary frame, enforcing `limits.maxValueBytes` BEFORE waiting or allocating.
+pub fun DecodeBinaryFrame(buf: Slice[U8], expectMagic: U8, limits: MemcachedLimits) -> ?BinaryFrame ! MemcachedError {
+	try limits.Validate()
+	let hdrOpt = try DecodeBinaryHeader(buf, expectMagic)
+	let hdr = match hdrOpt {
+		.Some(h) => h
+		.None => return .Ok(.None)
+	}
+	let extrasLen = hdr.extrasLen as I64
+	let keyLen = hdr.keyLen as I64
+	let bodyLen = hdr.bodyLen as I64
+	let valueLen = bodyLen - extrasLen - keyLen
+
+	// Pre-allocation budget check: allow small server error message bodies on non-OK responses.
+	let isErrorRes = expectMagic == BIN_MAGIC_RES && hdr.vbucketOrStatus != BIN_STATUS_OK
+	let maxAllowedVal = if isErrorRes && MAX_ERROR_BODY_BYTES > limits.maxValueBytes { MAX_ERROR_BODY_BYTES } else { limits.maxValueBytes }
+	if valueLen > maxAllowedVal {
+		return .Err(MemcachedError.LimitExceeded("declared binary value length exceeds maxValueBytes"))
+	}
+
+	let totalLen = BIN_HEADER_LEN + bodyLen
+	if buf.Len() < totalLen { return .Ok(.None) }
+
+	let extrasStart = BIN_HEADER_LEN
+	let keyStart = extrasStart + extrasLen
+	let valStart = keyStart + keyLen
+
+	let extras = List[U8].WithCapacity(extrasLen)
+	if extrasLen > 0 {
+		extras.AppendSlice(buf[extrasStart..keyStart])
+	}
+	let key = List[U8].WithCapacity(keyLen)
+	if keyLen > 0 {
+		key.AppendSlice(buf[keyStart..valStart])
+	}
+	let value = List[U8].WithCapacity(valueLen)
+	if valueLen > 0 {
+		value.AppendSlice(buf[valStart..totalLen])
+	}
+	.Ok(.Some(BinaryFrame{
+		header: hdr
+		extras: extras
+		key: key
+		value: value
+		consumed: totalLen
+	}))
+}
+
+/// Maps a binary response status code to a structured `MemcachedError`.
+pub fun BinaryStatusToError(status: U16, msg: String) -> MemcachedError {
+	let detail = if msg.Len() > 0 { msg } else { "binary status " + (status as I64).ToString() }
+	if status == BIN_STATUS_KEY_NOT_FOUND { return MemcachedError.NotFound(detail) }
+	if status == BIN_STATUS_KEY_EXISTS { return MemcachedError.Exists(detail) }
+	if status == BIN_STATUS_ITEM_NOT_STORED {
+		return MemcachedError.NotStored(detail)
+	}
+	if status == BIN_STATUS_VALUE_TOO_LARGE {
+		return MemcachedError.LimitExceeded(detail)
+	}
+	if status == BIN_STATUS_INVALID_ARGS {
+		return MemcachedError.Protocol("invalid arguments: " + detail)
+	}
+	if status == BIN_STATUS_NON_NUMERIC {
+		return MemcachedError.Protocol("non-numeric value: " + detail)
+	}
+	MemcachedError.Protocol(detail)
+}
+
+/// Decodes a binary `GET` response frame and validates opcode and opaque correlation.
+pub fun DecodeBinaryGetResponse(buf: Slice[U8], reqKey: String, expectOpaque: U32, limits: MemcachedLimits) -> ?BinaryGetResult ! MemcachedError {
+	let frameOpt = try DecodeBinaryFrame(buf, BIN_MAGIC_RES, limits)
+	let frame = match frameOpt {
+		.Some(f) => f
+		.None => return .Ok(.None)
+	}
+	if frame.header.opcode != BIN_OP_GET {
+		return .Err(MemcachedError.Protocol("unexpected binary opcode in GET response"))
+	}
+	if frame.header.opaque != expectOpaque {
+		return .Err(MemcachedError.Protocol("mismatched binary opaque in GET response"))
+	}
+	if frame.header.vbucketOrStatus != BIN_STATUS_OK {
+		let msg = String.FromBytes(frame.value.AsSlice())
+		return .Err(BinaryStatusToError(frame.header.vbucketOrStatus, msg))
+	}
+	if frame.extras.Len() != 4 {
+		return .Err(MemcachedError.Protocol("binary GET response must carry 4-byte flags extra"))
+	}
+	let flags = ReadU32BE(frame.extras.AsSlice(), 0)
+	let keyStr = if frame.key.Len() > 0 { String.FromBytes(frame.key.AsSlice()) } else { reqKey }
+	let item = MemcachedItem{
+		key: keyStr
+		value: frame.value
+		flags: flags
+		cas: frame.header.cas
+	}
+	.Ok(.Some(BinaryGetResult{ item: item; consumed: frame.consumed }))
+}
+
+/// Decodes a binary status-only response (`SET`/`ADD`/`REPLACE`/`DELETE`/`FLUSH`).
+pub fun DecodeBinaryStatusResponse(buf: Slice[U8], expectOpcode: U8, expectOpaque: U32, limits: MemcachedLimits) -> ?I64 ! MemcachedError {
+	let frameOpt = try DecodeBinaryFrame(buf, BIN_MAGIC_RES, limits)
+	let frame = match frameOpt {
+		.Some(f) => f
+		.None => return .Ok(.None)
+	}
+	if frame.header.opcode != expectOpcode {
+		return .Err(MemcachedError.Protocol("unexpected binary opcode in response"))
+	}
+	if frame.header.opaque != expectOpaque {
+		return .Err(MemcachedError.Protocol("mismatched binary opaque in response"))
+	}
+	if frame.header.vbucketOrStatus != BIN_STATUS_OK {
+		let msg = String.FromBytes(frame.value.AsSlice())
+		return .Err(BinaryStatusToError(frame.header.vbucketOrStatus, msg))
+	}
+	.Ok(.Some(frame.consumed))
+}
+
+/// Decodes a binary `INCREMENT`/`DECREMENT` response (8-byte big-endian counter value).
+pub fun DecodeBinaryCounterResponse(buf: Slice[U8], expectOpcode: U8, expectOpaque: U32, limits: MemcachedLimits) -> ?BinaryCounterResult ! MemcachedError {
+	let frameOpt = try DecodeBinaryFrame(buf, BIN_MAGIC_RES, limits)
+	let frame = match frameOpt {
+		.Some(f) => f
+		.None => return .Ok(.None)
+	}
+	if frame.header.opcode != expectOpcode {
+		return .Err(MemcachedError.Protocol("unexpected binary opcode in counter response"))
+	}
+	if frame.header.opaque != expectOpaque {
+		return .Err(MemcachedError.Protocol("mismatched binary opaque in counter response"))
+	}
+	if frame.header.vbucketOrStatus != BIN_STATUS_OK {
+		let msg = String.FromBytes(frame.value.AsSlice())
+		return .Err(BinaryStatusToError(frame.header.vbucketOrStatus, msg))
+	}
+	if frame.value.Len() != 8 {
+		return .Err(MemcachedError.Protocol("binary counter response must carry 8-byte value"))
+	}
+	let counter = ReadU64BE(frame.value.AsSlice(), 0)
+	.Ok(.Some(BinaryCounterResult{ value: counter; cas: frame.header.cas; consumed: frame.consumed }))
+}

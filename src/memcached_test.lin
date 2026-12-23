@@ -1,0 +1,369 @@
+//! Layer 1 (correctness) and Layer 2 (adversarial) Sans-IO tests for Memcached text and binary codecs.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun RepeatByte(ch: U8, count: I64) -> String {
+	let out = List[U8].WithCapacity(count)
+	var i: I64 = 0
+	for i < count {
+		out.Push(ch)
+		i += 1
+	}
+	String.FromBytes(out.AsSlice())
+}
+
+fun MakeBytes(text: String) -> List[U8] {
+	let out = List[U8].WithCapacity(text.Len())
+	out.AppendSlice(text.Bytes())
+	out
+}
+
+@Test
+fun TestKeyValidationBoundariesAndInjections(t: ^testing.Test) {
+	// Valid boundaries: 1 byte, 250 bytes, printable ASCII including punctuation and UTF-8.
+	t.AssertOk(ValidateKey("a"))
+	t.AssertOk(ValidateKey(RepeatByte(b'k', 250)))
+	t.AssertOk(ValidateKey("user:123/profile~v2!"))
+	t.AssertOk(ValidateKey("键:1"))
+
+	// Reject empty and 251 bytes.
+	match ValidateKey("") {
+		.Err(e) => t.Equal(e.kind.ToString(), "invalid key")
+		.Ok(_) => t.Assert(false, "empty key must fail")
+	}
+	match ValidateKey(RepeatByte(b'k', 251)) {
+		.Err(e) => t.Equal(e.kind.ToString(), "invalid key")
+		.Ok(_) => t.Assert(false, "251-byte key must fail")
+	}
+
+	// Reject injection payloads, whitespace, CR, LF, NUL, DEL, and control bytes.
+	let badKeys: List[String] = ["k\r\nflush_all\r\n", "has space", "has\ttab", "has\rcr", "has\nlf", "has\0nul", "\x01ctrl", " space", "\x7Fdel"]
+	for bad in badKeys {
+		match ValidateKey(bad) {
+			.Err(e) => t.Equal(e.kind.ToString(), "invalid key")
+			.Ok(_) => t.Assert(false, "bad key must be rejected: " + bad)
+		}
+		match EncodeTextGet(bad) {
+			.Err(e) => t.Equal(e.kind.ToString(), "invalid key")
+			.Ok(_) => t.Assert(false, "EncodeTextGet must reject bad key")
+		}
+		match EncodeBinaryGet(bad, 1u32) {
+			.Err(e) => t.Equal(e.kind.ToString(), "invalid key")
+			.Ok(_) => t.Assert(false, "EncodeBinaryGet must reject bad key")
+		}
+	}
+}
+
+@Test
+fun TestTextEncodersExactWireFormat(t: ^testing.Test) {
+	let limits = MemcachedLimits.Default()
+	let getBytes = t.AssertOk(EncodeTextGet("foo"))
+	t.Equal(String.FromBytes(getBytes.AsSlice()), "get foo\r\n")
+
+	let getsBytes = t.AssertOk(EncodeTextGets("foo"))
+	t.Equal(String.FromBytes(getsBytes.AsSlice()), "gets foo\r\n")
+
+	let setBytes = t.AssertOk(EncodeTextSet("foo", b"bar", 42u32, 60, limits))
+	t.Equal(String.FromBytes(setBytes.AsSlice()), "set foo 42 60 3\r\nbar\r\n")
+
+	let addBytes = t.AssertOk(EncodeTextAdd("k1", b"", 0u32, 0, limits))
+	t.Equal(String.FromBytes(addBytes.AsSlice()), "add k1 0 0 0\r\n\r\n")
+
+	let repBytes = t.AssertOk(EncodeTextReplace("k1", b"hello", 7u32, 300, limits))
+	t.Equal(String.FromBytes(repBytes.AsSlice()), "replace k1 7 300 5\r\nhello\r\n")
+
+	let delBytes = t.AssertOk(EncodeTextDelete("foo"))
+	t.Equal(String.FromBytes(delBytes.AsSlice()), "delete foo\r\n")
+
+	let incrBytes = t.AssertOk(EncodeTextIncr("cnt", 5u64))
+	t.Equal(String.FromBytes(incrBytes.AsSlice()), "incr cnt 5\r\n")
+
+	let decrBytes = t.AssertOk(EncodeTextDecr("cnt", 2u64))
+	t.Equal(String.FromBytes(decrBytes.AsSlice()), "decr cnt 2\r\n")
+
+	let flushBytes = EncodeTextFlushAll()
+	t.Equal(String.FromBytes(flushBytes.AsSlice()), "flush_all\r\n")
+
+	let quitBytes = EncodeTextQuit()
+	t.Equal(String.FromBytes(quitBytes.AsSlice()), "quit\r\n")
+
+	// Reject negative or overflowing TTL.
+	match EncodeTextSet("k", b"v", 0u32, -1, limits) {
+		.Err(e) => t.Equal(e.kind.ToString(), "protocol")
+		.Ok(_) => t.Assert(false, "negative ttl must fail")
+	}
+	match EncodeTextSet("k", b"v", 0u32, 4294967296, limits) {
+		.Err(e) => t.Equal(e.kind.ToString(), "protocol")
+		.Ok(_) => t.Assert(false, "ttl > U32::MAX must fail")
+	}
+}
+
+@Test
+fun TestTextDecodersCrlfLfPartialAndErrors(t: ^testing.Test) {
+	let limits = MemcachedLimits.Default()
+
+	// CRLF VALUE with CAS.
+	let rawCrlf = b"VALUE foo 12 5 987654321\r\nhello\r\nEND\r\n"
+	let resOpt = t.AssertOk(DecodeTextGet(rawCrlf, limits))
+	match resOpt {
+		.Some(res) => {
+			t.Equal(res.consumed, rawCrlf.Len())
+			match res.item {
+				.Some(item) => {
+					t.Equal(item.key, "foo")
+					t.Equal(String.FromBytes(item.value.AsSlice()), "hello")
+					t.Equal(item.flags as I64, 12)
+					t.Equal(item.cas as I64, 987654321)
+				}
+				.None => t.Assert(false, "expected item")
+			}
+		}
+		.None => t.Assert(false, "expected complete reply")
+	}
+
+	// LF-only VALUE (C8 compatibility).
+	let rawLf = b"VALUE bar 0 3\nabc\nEND\n"
+	let resLfOpt = t.AssertOk(DecodeTextGet(rawLf, limits))
+	match resLfOpt {
+		.Some(res) => {
+			t.Equal(res.consumed, rawLf.Len())
+			match res.item {
+				.Some(item) => {
+					t.Equal(item.key, "bar")
+					t.Equal(String.FromBytes(item.value.AsSlice()), "abc")
+				}
+				.None => t.Assert(false, "expected item")
+			}
+		}
+		.None => t.Assert(false, "expected complete LF reply")
+	}
+
+	// Partial reads return .Ok(.None).
+	let partialCount = rawCrlf.Len()
+	var cut: I64 = 0
+	for cut < partialCount {
+		let partOpt = t.AssertOk(DecodeTextGet(rawCrlf[0..cut], limits))
+		t.Assert(match partOpt {
+			.None => true
+			.Some(_) => false
+		}, "truncated reply must return None")
+		cut += 1
+	}
+
+	// Miss replies: END\r\n
+	let missOpt = t.AssertOk(DecodeTextGet(b"END\r\n", limits))
+	match missOpt {
+		.Some(res) => {
+			t.Equal(res.consumed, 5)
+			t.Assert(match res.item {
+				.None => true
+				.Some(_) => false
+			})
+		}
+		.None => t.Assert(false, "expected END")
+	}
+
+	// Store/delete/counter/flush replies.
+	match t.AssertOk(DecodeTextStore(b"STORED\r\n")) {
+		.Some(r) => t.Equal(r.consumed, 8)
+		.None => t.Assert(false)
+	}
+	match t.AssertOk(DecodeTextStore(b"NOT_STORED\r\n")) {
+		.Some(r) => {
+			t.Equal(r.consumed, 12)
+			t.Assert(match r.status {
+				.NotStored => true
+				_ => false
+			})
+		}
+		.None => t.Assert(false)
+	}
+	match t.AssertOk(DecodeTextStore(b"EXISTS\r\n")) {
+		.Some(r) => t.Assert(match r.status {
+			.Exists => true
+			_ => false
+		})
+		.None => t.Assert(false)
+	}
+	match t.AssertOk(DecodeTextDelete(b"DELETED\r\n")) {
+		.Some(r) => t.Equal(r.consumed, 9)
+		.None => t.Assert(false)
+	}
+	match t.AssertOk(DecodeTextCounter(b"42\r\n")) {
+		.Some(r) => t.Equal(r.value as I64, 42)
+		.None => t.Assert(false)
+	}
+	match DecodeTextCounter(b"NOT_FOUND\r\n") {
+		.Err(e) => t.Equal(e.kind.ToString(), "not found")
+		.Ok(_) => t.Assert(false)
+	}
+	match t.AssertOk(DecodeTextFlushAll(b"OK\r\n")) {
+		.Some(n) => t.Equal(n, 4)
+		.None => t.Assert(false)
+	}
+
+	// Bare CR rejected.
+	match DecodeTextStore(b"STORED\rBAD") {
+		.Err(e) => t.Equal(e.kind.ToString(), "protocol")
+		.Ok(_) => t.Assert(false, "bare CR must fail")
+	}
+	// Server error lines mapped to .Protocol.
+	match DecodeTextGet(b"SERVER_ERROR out of memory\r\n", limits) {
+		.Err(e) => t.Equal(e.kind.ToString(), "protocol")
+		.Ok(_) => t.Assert(false)
+	}
+}
+
+@Test
+fun TestTextPreAllocLimitAndBoundary(t: ^testing.Test) {
+	let limits = MemcachedLimits{ maxValueBytes: 5; ioTimeoutMs: 5000 }
+
+	// Exactly at limit (5 bytes) succeeds.
+	let okRaw = b"VALUE k 0 5\r\n12345\r\nEND\r\n"
+	match t.AssertOk(DecodeTextGet(okRaw, limits)) {
+		.Some(res) => match res.item {
+			.Some(it) => t.Equal(String.FromBytes(it.value.AsSlice()), "12345")
+			.None => t.Assert(false)
+		}
+		.None => t.Assert(false)
+	}
+
+	// limit + 1 (6 bytes) rejected BEFORE reading payload or allocating.
+	let overRaw = b"VALUE k 0 6\r\n"
+	match DecodeTextGet(overRaw, limits) {
+		.Err(e) => t.Equal(e.kind.ToString(), "limit exceeded")
+		.Ok(_) => t.Assert(false, "limit + 1 must fail before payload")
+	}
+
+	// Huge forged length (999 GB) rejected immediately without allocating or waiting.
+	let bombRaw = b"VALUE k 0 999999999999\r\n"
+	match DecodeTextGet(bombRaw, limits) {
+		.Err(e) => t.Equal(e.kind.ToString(), "limit exceeded")
+		.Ok(_) => t.Assert(false, "forged huge VALUE length must fail immediately")
+	}
+
+	// Encoder also rejects limit + 1.
+	match EncodeTextSet("k", b"123456", 0u32, 0, limits) {
+		.Err(e) => t.Equal(e.kind.ToString(), "limit exceeded")
+		.Ok(_) => t.Assert(false)
+	}
+}
+
+@Test
+fun TestBinaryCodecAndAdversarialFrames(t: ^testing.Test) {
+	let limits = MemcachedLimits{ maxValueBytes: 64; ioTimeoutMs: 5000 }
+
+	// Binary SET request header verification (0x80 magic, 24B header, 8B extras).
+	let setReq = t.AssertOk(EncodeBinarySet("hello", b"world", 0x12345678u32, 90, 77u32, limits))
+	let reqHdrOpt = t.AssertOk(DecodeBinaryHeader(setReq.AsSlice(), BIN_MAGIC_REQ))
+	match reqHdrOpt {
+		.Some(h) => {
+			t.Equal(h.magic as I64, 0x80)
+			t.Equal(h.opcode as I64, BIN_OP_SET as I64)
+			t.Equal(h.keyLen as I64, 5)
+			t.Equal(h.extrasLen as I64, 8)
+			t.Equal(h.bodyLen as I64, 18)
+			t.Equal(h.opaque as I64, 77)
+		}
+		.None => t.Assert(false)
+	}
+
+	// Binary GET response round-trip (0x81 magic).
+	let resBuf: List[U8] = []
+	t.AssertOk(EncodeBinaryFrameInto(resBuf, BIN_MAGIC_RES, BIN_OP_GET, BIN_STATUS_OK, b"\x00\x00\x00\x2a", b"hello", b"world", 99u32, 12345u64))
+	match t.AssertOk(DecodeBinaryGetResponse(resBuf.AsSlice(), "hello", 99u32, limits)) {
+		.Some(res) => {
+			t.Equal(res.consumed, resBuf.Len())
+			t.Equal(res.item.key, "hello")
+			t.Equal(String.FromBytes(res.item.value.AsSlice()), "world")
+			t.Equal(res.item.flags as I64, 42)
+			t.Equal(res.item.cas as I64, 12345)
+		}
+		.None => t.Assert(false)
+	}
+
+	// Truncated binary response returns .Ok(.None).
+	let truncOpt = t.AssertOk(DecodeBinaryGetResponse(resBuf.AsSlice()[0..resBuf.Len() - 1], "hello", 99u32, limits))
+	t.Assert(match truncOpt {
+		.None => true
+		.Some(_) => false
+	})
+
+	// Forged oversized bodyLen (only 24-byte header present!) rejected BEFORE allocating or waiting.
+	let forgedHdr: List[U8] = []
+	EncodeBinaryHeaderInto(forgedHdr, BinaryHeader{
+		magic: BIN_MAGIC_RES
+		opcode: BIN_OP_GET
+		keyLen: 0u16
+		extrasLen: 4u8
+		dataType: 0u8
+		vbucketOrStatus: BIN_STATUS_OK
+		bodyLen: 0x7fffffffu32
+		opaque: 1u32
+		cas: 0u64
+	})
+	match DecodeBinaryFrame(forgedHdr.AsSlice(), BIN_MAGIC_RES, limits) {
+		.Err(e) => t.Equal(e.kind.ToString(), "limit exceeded")
+		.Ok(_) => t.Assert(false, "forged 2GB bodyLen must fail before allocation")
+	}
+
+	// Boundary: limit (64) passes, limit+1 (65) fails.
+	let payload64 = MakeBytes(RepeatByte(b'x', 64))
+	let payload65 = MakeBytes(RepeatByte(b'x', 65))
+	let frame64: List[U8] = []
+	t.AssertOk(EncodeBinaryFrameInto(frame64, BIN_MAGIC_RES, BIN_OP_GET, BIN_STATUS_OK, b"\x00\x00\x00\x00", b"", payload64.AsSlice(), 5u32, 0u64))
+	match t.AssertOk(DecodeBinaryGetResponse(frame64.AsSlice(), "k", 5u32, limits)) {
+		.Some(r) => t.Equal(r.item.value.Len(), 64)
+		.None => t.Assert(false)
+	}
+	let frame65: List[U8] = []
+	t.AssertOk(EncodeBinaryFrameInto(frame65, BIN_MAGIC_RES, BIN_OP_GET, BIN_STATUS_OK, b"\x00\x00\x00\x00", b"", payload65.AsSlice(), 5u32, 0u64))
+	match DecodeBinaryGetResponse(frame65.AsSlice(), "k", 5u32, limits) {
+		.Err(e) => t.Equal(e.kind.ToString(), "limit exceeded")
+		.Ok(_) => t.Assert(false)
+	}
+
+	// Wrong magic, wrong opcode, wrong opaque rejected.
+	let badMagic: List[U8] = []
+	t.AssertOk(EncodeBinaryFrameInto(badMagic, BIN_MAGIC_REQ, BIN_OP_GET, BIN_STATUS_OK, b"\x00\x00\x00\x00", b"", b"v", 1u32, 0u64))
+	match DecodeBinaryGetResponse(badMagic.AsSlice(), "k", 1u32, limits) {
+		.Err(e) => t.Equal(e.kind.ToString(), "protocol")
+		.Ok(_) => t.Assert(false)
+	}
+	match DecodeBinaryGetResponse(resBuf.AsSlice(), "hello", 100u32, limits) {
+		.Err(e) => t.Equal(e.kind.ToString(), "protocol")
+		.Ok(_) => t.Assert(false)
+	}
+	match DecodeBinaryStatusResponse(resBuf.AsSlice(), BIN_OP_SET, 99u32, limits) {
+		.Err(e) => t.Equal(e.kind.ToString(), "protocol")
+		.Ok(_) => t.Assert(false)
+	}
+
+	// Status codes mapping.
+	t.Equal(BinaryStatusToError(BIN_STATUS_KEY_NOT_FOUND, "").kind.ToString(), "not found")
+	t.Equal(BinaryStatusToError(BIN_STATUS_KEY_EXISTS, "").kind.ToString(), "exists")
+	t.Equal(BinaryStatusToError(BIN_STATUS_ITEM_NOT_STORED, "").kind.ToString(), "not stored")
+	t.Equal(BinaryStatusToError(BIN_STATUS_VALUE_TOO_LARGE, "").kind.ToString(), "limit exceeded")
+	t.Equal(BinaryStatusToError(BIN_STATUS_INVALID_ARGS, "").kind.ToString(), "protocol")
+	t.Equal(BinaryStatusToError(BIN_STATUS_NON_NUMERIC, "").kind.ToString(), "protocol")
+
+	// bodyLen < extrasLen + keyLen rejected.
+	let badLenHdr: List[U8] = []
+	EncodeBinaryHeaderInto(badLenHdr, BinaryHeader{
+		magic: BIN_MAGIC_RES
+		opcode: BIN_OP_GET
+		keyLen: 5u16
+		extrasLen: 4u8
+		dataType: 0u8
+		vbucketOrStatus: 0u16
+		bodyLen: 8u32
+		opaque: 1u32
+		cas: 0u64
+	})
+	match DecodeBinaryHeader(badLenHdr.AsSlice(), BIN_MAGIC_RES) {
+		.Err(e) => t.Equal(e.kind.ToString(), "protocol")
+		.Ok(_) => t.Assert(false)
+	}
+}

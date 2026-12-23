@@ -1,0 +1,292 @@
+//! Core types, structured errors, strict key validation, and wire helpers for Memcached.
+
+pub const MAX_KEY_BYTES: I64 = 250
+pub const DEFAULT_MAX_VALUE_BYTES: I64 = 1048576
+pub const DEFAULT_IO_TIMEOUT_MS: I64 = 5000
+pub const MAX_TTL_SECONDS: I64 = 4294967295
+pub const MAX_TEXT_LINE_BYTES: I64 = 1024
+pub const MAX_ERROR_BODY_BYTES: I64 = 1024
+
+pub enum MemcachedErrorKind {
+	InvalidKey
+	NotFound
+	NotStored
+	Exists
+	Protocol
+	LimitExceeded
+	Timeout
+	Io
+}
+
+def MemcachedErrorKind: ToString {
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidKey => "invalid key"
+			.NotFound => "not found"
+			.NotStored => "not stored"
+			.Exists => "exists"
+			.Protocol => "protocol"
+			.LimitExceeded => "limit exceeded"
+			.Timeout => "timeout"
+			.Io => "io"
+		}
+	}
+}
+
+pub struct MemcachedError {
+	pub kind: MemcachedErrorKind
+	pub message: String
+}
+
+def MemcachedError {
+	pub fun New(kind: MemcachedErrorKind, message: String) -> MemcachedError {
+		MemcachedError{ kind: kind; message: message }
+	}
+
+	pub fun InvalidKey(message: String) -> MemcachedError {
+		MemcachedError{ kind: .InvalidKey; message: message }
+	}
+
+	pub fun NotFound(message: String) -> MemcachedError {
+		MemcachedError{ kind: .NotFound; message: message }
+	}
+
+	pub fun NotStored(message: String) -> MemcachedError {
+		MemcachedError{ kind: .NotStored; message: message }
+	}
+
+	pub fun Exists(message: String) -> MemcachedError {
+		MemcachedError{ kind: .Exists; message: message }
+	}
+
+	pub fun Protocol(message: String) -> MemcachedError {
+		MemcachedError{ kind: .Protocol; message: message }
+	}
+
+	pub fun LimitExceeded(message: String) -> MemcachedError {
+		MemcachedError{ kind: .LimitExceeded; message: message }
+	}
+
+	pub fun Timeout(message: String) -> MemcachedError {
+		MemcachedError{ kind: .Timeout; message: message }
+	}
+
+	pub fun Io(message: String) -> MemcachedError {
+		MemcachedError{ kind: .Io; message: message }
+	}
+}
+
+def MemcachedError: ToString {
+	pub fun ToString(self) -> String {
+		self.kind.ToString() + ": " + self.message
+	}
+}
+
+pub enum MemcachedProtocol {
+	Text
+	Binary
+}
+
+pub struct MemcachedItem {
+	pub key: String
+	pub value: List[U8]
+	pub flags: U32 = 0u32
+	pub cas: U64 = 0u64
+}
+
+pub struct MemcachedLimits {
+	pub maxValueBytes: I64 = 1048576
+	pub ioTimeoutMs: I64 = 5000
+}
+
+def MemcachedLimits {
+	pub fun Default() -> MemcachedLimits {
+		MemcachedLimits{
+			maxValueBytes: DEFAULT_MAX_VALUE_BYTES
+			ioTimeoutMs: DEFAULT_IO_TIMEOUT_MS
+		}
+	}
+
+	pub fun Validate(self) -> Unit ! MemcachedError {
+		if self.maxValueBytes < 0 {
+			return .Err(MemcachedError.LimitExceeded("maxValueBytes must be non-negative"))
+		}
+		if self.ioTimeoutMs < 0 {
+			return .Err(MemcachedError.Protocol("ioTimeoutMs must be non-negative"))
+		}
+		.Ok(.())
+	}
+}
+
+/// Validates a Memcached key: 1..250 bytes, rejecting whitespace, CR, LF, NUL, and control bytes (< 0x21 or 0x7f).
+@NoGC
+pub fun ValidateKeyBytes(key: Slice[U8]) -> Bool {
+	let n = key.Len()
+	if n < 1 || n > MAX_KEY_BYTES { return false }
+	var i: I64 = 0
+	for i < n {
+		let b = key[i]
+		if b < 0x21u8 || b == 0x7fu8 { return false }
+		i += 1
+	}
+	true
+}
+
+/// Validates a Memcached key string and returns a structured `.InvalidKey` error on violation.
+pub fun ValidateKey(key: String) -> Unit ! MemcachedError {
+	let b = key.Bytes()
+	if b.Len() < 1 || b.Len() > MAX_KEY_BYTES {
+		return .Err(MemcachedError.InvalidKey("key length must be in 1..250 bytes"))
+	}
+	var i: I64 = 0
+	for i < b.Len() {
+		let ch = b[i]
+		if ch < 0x21u8 || ch == 0x7fu8 {
+			return .Err(MemcachedError.InvalidKey("key contains forbidden whitespace or control byte"))
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+/// Validates an expiration TTL in seconds fits in unsigned 32-bit wire encoding.
+pub fun ValidateTtlSec(ttlSec: I64) -> Unit ! MemcachedError {
+	if ttlSec < 0 || ttlSec > MAX_TTL_SECONDS {
+		return .Err(MemcachedError.Protocol("ttlSec must be in 0..4294967295"))
+	}
+	.Ok(.())
+}
+
+/// Validates a value payload fits within `limits.maxValueBytes`.
+pub fun ValidateValueLen(valLen: I64, limits: MemcachedLimits) -> Unit ! MemcachedError {
+	if limits.maxValueBytes < 0 {
+		return .Err(MemcachedError.LimitExceeded("maxValueBytes must be non-negative"))
+	}
+	if valLen < 0 || valLen > limits.maxValueBytes {
+		return .Err(MemcachedError.LimitExceeded("value length exceeds maxValueBytes"))
+	}
+	.Ok(.())
+}
+
+/// Appends an unsigned 16-bit integer in big-endian byte order.
+pub fun AppendU16BE(dst: List[U8], v: U16) {
+	dst.Push((v >> 8u16 & 0xffu16) as U8)
+	dst.Push((v & 0xffu16) as U8)
+}
+
+/// Appends an unsigned 32-bit integer in big-endian byte order.
+pub fun AppendU32BE(dst: List[U8], v: U32) {
+	dst.Push((v >> 24u32 & 0xffu32) as U8)
+	dst.Push((v >> 16u32 & 0xffu32) as U8)
+	dst.Push((v >> 8u32 & 0xffu32) as U8)
+	dst.Push((v & 0xffu32) as U8)
+}
+
+/// Appends an unsigned 64-bit integer in big-endian byte order.
+pub fun AppendU64BE(dst: List[U8], v: U64) {
+	dst.Push((v >> 56u64 & 0xffu64) as U8)
+	dst.Push((v >> 48u64 & 0xffu64) as U8)
+	dst.Push((v >> 40u64 & 0xffu64) as U8)
+	dst.Push((v >> 32u64 & 0xffu64) as U8)
+	dst.Push((v >> 24u64 & 0xffu64) as U8)
+	dst.Push((v >> 16u64 & 0xffu64) as U8)
+	dst.Push((v >> 8u64 & 0xffu64) as U8)
+	dst.Push((v & 0xffu64) as U8)
+}
+
+/// Reads an unsigned 16-bit integer in big-endian byte order at `off`.
+@NoGC
+pub fun ReadU16BE(src: Slice[U8], off: I64) -> U16 {
+	src[off] as U16 << 8u16 | src[off + 1] as U16
+}
+
+/// Reads an unsigned 32-bit integer in big-endian byte order at `off`.
+@NoGC
+pub fun ReadU32BE(src: Slice[U8], off: I64) -> U32 {
+	src[off] as U32 << 24u32 | src[off + 1] as U32 << 16u32 | src[off + 2] as U32 << 8u32 | src[off + 3] as U32
+}
+
+/// Reads an unsigned 64-bit integer in big-endian byte order at `off`.
+@NoGC
+pub fun ReadU64BE(src: Slice[U8], off: I64) -> U64 {
+	let hi = ReadU32BE(src, off) as U64
+	let lo = ReadU32BE(src, off + 4) as U64
+	hi << 32u64 | lo
+}
+
+/// Appends an unsigned 64-bit integer formatted as ASCII decimal digits without intermediate String allocation.
+pub fun AppendU64Ascii(dst: List[U8], v: U64) {
+	if v == 0u64 {
+		dst.Push(b'0')
+		return
+	}
+	var tmp = Array[U8, 20].Zero()
+	var n = v
+	var idx: I64 = 0
+	for n > 0u64 {
+		tmp[idx] = (n % 10u64) as U8 + b'0'
+		n = n / 10u64
+		idx += 1
+	}
+	for idx > 0 {
+		idx -= 1
+		dst.Push(tmp[idx])
+	}
+}
+
+/// Parses a non-empty ASCII decimal slice into a `U64`, rejecting whitespace, signs, non-digits, and overflow.
+@NoGC
+pub fun ParseU64AsciiStrict(src: Slice[U8]) -> ?U64 {
+	if src.Len() == 0 { return .None }
+	let maxDiv10: U64 = 1844674407370955161u64
+	let maxMod10: U64 = 5u64
+	var acc: U64 = 0u64
+	var i: I64 = 0
+	for i < src.Len() {
+		let b = src[i]
+		if b < b'0' || b > b'9' { return .None }
+		let d = (b - b'0') as U64
+		if acc > maxDiv10 || acc == maxDiv10 && d > maxMod10 { return .None }
+		acc = acc * 10u64 + d
+		i += 1
+	}
+	.Some(acc)
+}
+
+/// Parses a non-empty ASCII decimal slice into a non-negative `I64`, rejecting overflow.
+@NoGC
+pub fun ParseNonNegI64AsciiStrict(src: Slice[U8]) -> ?I64 {
+	match ParseU64AsciiStrict(src) {
+		.Some(v) => {
+			if v > 9223372036854775807u64 { return .None }
+			.Some(v as I64)
+		}
+		.None => .None
+	}
+}
+
+/// Returns true if two byte slices are equal.
+@NoGC
+pub fun BytesEqual(a: Slice[U8], b: Slice[U8]) -> Bool {
+	if a.Len() != b.Len() { return false }
+	var i: I64 = 0
+	for i < a.Len() {
+		if a[i] != b[i] { return false }
+		i += 1
+	}
+	true
+}
+
+/// Shifts a byte buffer left by dropping the first `count` bytes.
+pub fun ConsumeBufferPrefix(buf: List[U8], count: I64) {
+	if count <= 0 { return }
+	if count >= buf.Len() {
+		buf.Clear()
+		return
+	}
+	let remaining = buf.Len() - count
+	let tmp = List[U8].WithCapacity(remaining)
+	tmp.AppendSlice(buf.AsSlice()[count..buf.Len()])
+	buf.Clear()
+	buf.AppendSlice(tmp.AsSlice())
+}
