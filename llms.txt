@@ -1,0 +1,132 @@
+# Lin Programming Language — LLM Reference (lin 0.21.0)
+
+> Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
+
+## Syntax & Anti-Hallucination Quick Reference
+- **Declarations**: `fun Name(a: I64, b: String) -> I64 { ... }`, `let x = 1` (immutable), `var y = 2` (mutable), `const N = 10`. Visibility: `pub`, `internal`, or private by default. No `fn`, `mut`, `:=`, or mandatory semicolons.
+- **Methods & Traits**: `def Point { pub fun Len(self) -> F64 { ... }; pub fun Move(var self, dx: F64) { ... } }` and `def Point: ToString { ... }` (use `def`, NOT `impl`).
+- **Types & Generics**: `I8/I16/I32/I64/I128/ISize`, `U8/U16/U32/U64/U128/USize`, `F16/F32/F64`, `Bool`, `Char`, `String`, `Unit` (`F16`/`I128`/`U128` are non-FFI-safe across `@Extern`/`@Export`). Generics use brackets: `List[T]`, `Map[K, V]`, `Set[T]`, `?T` (`Option[T]`), `T ! E` (`Result[T, E]`), `^T` (heap ref), `*T` (unsafe raw ptr).
+- **Literals & Strings**: list `[1, 2]`, map `["k": 1]`, empty map `[:]`, struct `Point{ x: 1; y: 2 }` (separate inline fields with `;` or newlines, NOT `,`), byte literal `b'a'`, string interpolation `"hi ${name}"`, multiline indent-stripped `"""..."""` (content begins on next line), and raw strings `#"no "escape""#` / `#"""..."""#`.
+- **Control Flow**: `if cond { ... } else { ... }`, `if let .Some(v) = opt { ... }`, `for x in xs { ... }`, `for cond { ... }` (NO `while` keyword), `match v { .Ok(x) => x; .Err(e) => ... }`, `defer { ... }`.
+- **Error Handling**: `Result[T, E]` is written `T ! E` with `.Ok(v)` / `.Err(e)`. Propagate errors with prefix `try expr` (NOT postfix `?`). Coalesce `?T` with `opt ?? fallback`.
+- **Concurrency**: `let tk = spawn { ... }; tk.Join()`, `Channel[T].New(cap)` (`ch <- v`, `<-ch`), `Mutex[T].New(init)` (`.With[R]((st) => ...)` / `.Get()` / `.Set(v)`).
+- **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
+- **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
+
+## Module `src` [Requires: `HAS_NET`]
+Sans-IO Memcached binary protocol (0x80 request / 0x81 response, 24-byte header) codec.
+- `pub const BIN_MAGIC_REQ: U8`
+- `pub const BIN_MAGIC_RES: U8`
+- `pub const BIN_HEADER_LEN: I64`
+- `pub const BIN_OP_GET: U8`
+- `pub const BIN_OP_SET: U8`
+- `pub const BIN_OP_ADD: U8`
+- `pub const BIN_OP_REPLACE: U8`
+- `pub const BIN_OP_DELETE: U8`
+- `pub const BIN_OP_INCREMENT: U8`
+- `pub const BIN_OP_DECREMENT: U8`
+- `pub const BIN_OP_QUIT: U8`
+- `pub const BIN_OP_FLUSH: U8`
+- `pub const BIN_STATUS_OK: U16`
+- `pub const BIN_STATUS_KEY_NOT_FOUND: U16`
+- `pub const BIN_STATUS_KEY_EXISTS: U16`
+- `pub const BIN_STATUS_VALUE_TOO_LARGE: U16`
+- `pub const BIN_STATUS_INVALID_ARGS: U16`
+- `pub const BIN_STATUS_ITEM_NOT_STORED: U16`
+- `pub const BIN_STATUS_NON_NUMERIC: U16`
+- `pub const BIN_EXP_NO_CREATE: U32` — Expiration sentinel instructing binary `incr`/`decr` not to create missing keys.
+- `pub struct BinaryHeader { pub magic: U8 pub opcode: U8 pub keyLen: U16 pub extrasLen: U8 pub dataType: U8 pub vbucketOrStatus: U16 pub bodyLen: U32 pub opaque: U32 pub cas: U64 }` — Expiration sentinel instructing binary `incr`/`decr` not to create missing keys.
+- `pub struct BinaryFrame { pub header: BinaryHeader pub extras: List[U8] pub key: List[U8] pub value: List[U8] pub consumed: I64 }`
+- `pub struct BinaryGetResult { pub item: MemcachedItem pub consumed: I64 }`
+- `pub struct BinaryCounterResult { pub value: U64 pub cas: U64 pub consumed: I64 }`
+- `pub fun EncodeBinaryHeaderInto(dst: List[U8], hdr: BinaryHeader)` — Appends a 24-byte Memcached binary protocol header in network byte order.
+- `pub fun EncodeBinaryFrameInto(dst: List[U8], magic: U8, opcode: U8, statusOrVbucket: U16, extras: Slice[U8], key: Slice[U8], value: Slice[U8], opaque: U32, cas: U64) -> Result[Unit,MemcachedError]` — Encodes a complete binary protocol frame into `dst`.
+- `pub fun EncodeBinaryGet(key: String, opaque: U32) -> Result[List[U8],MemcachedError]` — Encodes a binary `GET` request.
+- `pub fun EncodeBinaryStoreInto(dst: List[U8], opcode: U8, key: String, val: Slice[U8], flags: U32, ttlSec: I64, opaque: U32, cas: U64, limits: MemcachedLimits) -> Result[Unit,MemcachedError]` — Encodes a binary `SET`/`ADD`/`REPLACE` request into `dst`.
+- `pub fun EncodeBinarySet(key: String, val: Slice[U8], flags: U32, ttlSec: I64, opaque: U32, limits: MemcachedLimits) -> Result[List[U8],MemcachedError]` — Encodes a binary `SET` request.
+- `pub fun EncodeBinaryAdd(key: String, val: Slice[U8], flags: U32, ttlSec: I64, opaque: U32, limits: MemcachedLimits) -> Result[List[U8],MemcachedError]` — Encodes a binary `ADD` request.
+- `pub fun EncodeBinaryReplace(key: String, val: Slice[U8], flags: U32, ttlSec: I64, opaque: U32, limits: MemcachedLimits) -> Result[List[U8],MemcachedError]` — Encodes a binary `REPLACE` request.
+- `pub fun EncodeBinaryDelete(key: String, opaque: U32) -> Result[List[U8],MemcachedError]` — Encodes a binary `DELETE` request.
+- `pub fun EncodeBinaryCounter(opcode: U8, key: String, delta: U64, initial: U64, ttlSec: U32, opaque: U32) -> Result[List[U8],MemcachedError]` — Encodes a binary `INCREMENT` or `DECREMENT` request (20-byte extras: delta, initial, expiration).
+- `pub fun EncodeBinaryFlushAll(ttlSec: U32, opaque: U32) -> List[U8]` — Encodes a binary `FLUSH` request (optional 4-byte expiration extra when `ttlSec > 0`).
+- `pub fun EncodeBinaryQuit(opaque: U32) -> List[U8]` — Encodes a binary `QUIT` request.
+- `pub fun DecodeBinaryHeader(buf: Slice[U8], expectMagic: U8) -> Result[Option[BinaryHeader],MemcachedError]` — Decodes and validates a 24-byte binary protocol header.
+- `pub fun DecodeBinaryFrame(buf: Slice[U8], expectMagic: U8, limits: MemcachedLimits) -> Result[Option[BinaryFrame],MemcachedError]` — Decodes a complete binary frame, enforcing `limits.maxValueBytes` BEFORE waiting or allocating.
+- `pub fun BinaryStatusToError(status: U16, msg: String) -> MemcachedError` — Maps a binary response status code to a structured `MemcachedError`.
+- `pub fun DecodeBinaryGetResponse(buf: Slice[U8], reqKey: String, expectOpaque: U32, limits: MemcachedLimits) -> Result[Option[BinaryGetResult],MemcachedError]` — Decodes a binary `GET` response frame and validates opcode and opaque correlation.
+- `pub fun DecodeBinaryStatusResponse(buf: Slice[U8], expectOpcode: U8, expectOpaque: U32, limits: MemcachedLimits) -> Result[Option[I64],MemcachedError]` — Decodes a binary status-only response (`SET`/`ADD`/`REPLACE`/`DELETE`/`FLUSH`).
+- `pub fun DecodeBinaryCounterResponse(buf: Slice[U8], expectOpcode: U8, expectOpaque: U32, limits: MemcachedLimits) -> Result[Option[BinaryCounterResult],MemcachedError]` — Decodes a binary `INCREMENT`/`DECREMENT` response (8-byte big-endian counter value).
+- `pub struct MemcachedClient { /* private fields */ }`
+- `pub fun Connect(addr: String, proto: MemcachedProtocol, limits: MemcachedLimits) -> Result[MemcachedClient,MemcachedError]` — Connects to a Memcached server at `addr` (`host:port` or `[ipv6]:port`).
+- `pub fun MemcachedClient.FromStream(stream: net.TcpStream, proto: MemcachedProtocol, limits: MemcachedLimits) -> Result[MemcachedClient,MemcachedError]` — Connects using an already-established `net.TcpStream`.
+- `pub fun MemcachedClient.Get(var self, key: String) -> Result[MemcachedItem,MemcachedError]` — Retrieves a stored item by key. Returns `.NotFound` when the key does not exist.
+- `pub fun MemcachedClient.Set(var self, key: String, val: Slice[U8], flags: U32, ttlSec: I64) -> Result[Unit,MemcachedError]` — Stores `val` under `key` unconditionally with `flags` and expiration `ttlSec`.
+- `pub fun MemcachedClient.Add(var self, key: String, val: Slice[U8], flags: U32, ttlSec: I64) -> Result[Unit,MemcachedError]` — Stores `val` only if `key` does not already exist.
+- `pub fun MemcachedClient.Replace(var self, key: String, val: Slice[U8], flags: U32, ttlSec: I64) -> Result[Unit,MemcachedError]` — Stores `val` only if `key` already exists.
+- `pub fun MemcachedClient.Delete(var self, key: String) -> Result[Unit,MemcachedError]` — Deletes `key`. Returns `.NotFound` if the key does not exist.
+- `pub fun MemcachedClient.Incr(var self, key: String, delta: U64) -> Result[U64,MemcachedError]` — Atomically increments a numeric key by `delta`.
+- `pub fun MemcachedClient.Decr(var self, key: String, delta: U64) -> Result[U64,MemcachedError]` — Atomically decrements a numeric key by `delta` (clamped at 0).
+- `pub fun MemcachedClient.FlushAll(var self) -> Result[Unit,MemcachedError]` — Invalidates all existing items on the server.
+- `pub fun MemcachedClient.Quit(var self) -> Result[Unit,MemcachedError]` — Sends a `QUIT` command and closes the underlying connection.
+- `pub fun MemcachedClient.Close(var self)` — Closes the client connection (idempotent).
+- `pub const MAX_KEY_BYTES: I64`
+- `pub const DEFAULT_MAX_VALUE_BYTES: I64`
+- `pub const DEFAULT_IO_TIMEOUT_MS: I64`
+- `pub const MAX_TTL_SECONDS: I64`
+- `pub const MAX_TEXT_LINE_BYTES: I64`
+- `pub const MAX_ERROR_BODY_BYTES: I64`
+- `pub enum MemcachedErrorKind { InvalidKey NotFound NotStored Exists Protocol LimitExceeded Timeout Io }`
+- `pub fun MemcachedErrorKind.ToString(self) -> String`
+- `pub struct MemcachedError { pub kind: MemcachedErrorKind pub message: String }`
+- `pub fun MemcachedError.New(kind: MemcachedErrorKind, message: String) -> MemcachedError`
+- `pub fun MemcachedError.InvalidKey(message: String) -> MemcachedError`
+- `pub fun MemcachedError.NotFound(message: String) -> MemcachedError`
+- `pub fun MemcachedError.NotStored(message: String) -> MemcachedError`
+- `pub fun MemcachedError.Exists(message: String) -> MemcachedError`
+- `pub fun MemcachedError.Protocol(message: String) -> MemcachedError`
+- `pub fun MemcachedError.LimitExceeded(message: String) -> MemcachedError`
+- `pub fun MemcachedError.Timeout(message: String) -> MemcachedError`
+- `pub fun MemcachedError.Io(message: String) -> MemcachedError`
+- `pub fun MemcachedError.ToString(self) -> String`
+- `pub enum MemcachedProtocol { Text Binary }`
+- `pub struct MemcachedItem { pub key: String pub value: List[U8] pub flags: U32 pub cas: U64 }`
+- `pub struct MemcachedLimits { pub maxValueBytes: I64 pub ioTimeoutMs: I64 }`
+- `pub fun MemcachedLimits.Default() -> MemcachedLimits`
+- `pub fun MemcachedLimits.Validate(self) -> Result[Unit,MemcachedError]`
+- `pub fun ValidateKeyBytes(key: Slice[U8]) -> Bool` — Validates a Memcached key: 1..250 bytes, rejecting whitespace, CR, LF, NUL, and control bytes (< 0x21 or 0x7f).
+- `pub fun ValidateKey(key: String) -> Result[Unit,MemcachedError]` — Validates a Memcached key string and returns a structured `.InvalidKey` error on violation.
+- `pub fun ValidateTtlSec(ttlSec: I64) -> Result[Unit,MemcachedError]` — Validates an expiration TTL in seconds fits in unsigned 32-bit wire encoding.
+- `pub fun ValidateValueLen(valLen: I64, limits: MemcachedLimits) -> Result[Unit,MemcachedError]` — Validates a value payload fits within `limits.maxValueBytes`.
+- `pub fun AppendU16BE(dst: List[U8], v: U16)` — Appends an unsigned 16-bit integer in big-endian byte order.
+- `pub fun AppendU32BE(dst: List[U8], v: U32)` — Appends an unsigned 32-bit integer in big-endian byte order.
+- `pub fun AppendU64BE(dst: List[U8], v: U64)` — Appends an unsigned 64-bit integer in big-endian byte order.
+- `pub fun ReadU16BE(src: Slice[U8], off: I64) -> U16` — Reads an unsigned 16-bit integer in big-endian byte order at `off`.
+- `pub fun ReadU32BE(src: Slice[U8], off: I64) -> U32` — Reads an unsigned 32-bit integer in big-endian byte order at `off`.
+- `pub fun ReadU64BE(src: Slice[U8], off: I64) -> U64` — Reads an unsigned 64-bit integer in big-endian byte order at `off`.
+- `pub fun AppendU64Ascii(dst: List[U8], v: U64)` — Appends an unsigned 64-bit integer formatted as ASCII decimal digits without intermediate String allocation.
+- `pub fun ParseU64AsciiStrict(src: Slice[U8]) -> Option[U64]` — Parses a non-empty ASCII decimal slice into a `U64`, rejecting whitespace, signs, non-digits, and overflow.
+- `pub fun ParseNonNegI64AsciiStrict(src: Slice[U8]) -> Option[I64]` — Parses a non-empty ASCII decimal slice into a non-negative `I64`, rejecting overflow.
+- `pub fun BytesEqual(a: Slice[U8], b: Slice[U8]) -> Bool` — Returns true if two byte slices are equal.
+- `pub fun ConsumeBufferPrefix(buf: List[U8], count: I64)` — Shifts a byte buffer left by dropping the first `count` bytes.
+- `pub struct TextGetResult { pub item: Option[MemcachedItem] pub consumed: I64 }`
+- `pub enum TextStoreStatus { Stored NotStored Exists NotFound }`
+- `pub struct TextStoreResult { pub status: TextStoreStatus pub consumed: I64 }`
+- `pub struct TextCounterResult { pub value: U64 pub consumed: I64 }`
+- `pub fun EncodeTextGetInto(dst: List[U8], key: String) -> Result[Unit,MemcachedError]` — Encodes a text-protocol `get <key>\r\n` command into `dst`.
+- `pub fun EncodeTextGet(key: String) -> Result[List[U8],MemcachedError]` — Encodes a text-protocol `get <key>\r\n` command.
+- `pub fun EncodeTextGets(key: String) -> Result[List[U8],MemcachedError]` — Encodes a text-protocol `gets <key>\r\n` command (requests CAS token).
+- `pub fun EncodeTextStoreInto(dst: List[U8], cmd: Slice[U8], key: String, val: Slice[U8], flags: U32, ttlSec: I64, limits: MemcachedLimits) -> Result[Unit,MemcachedError]` — Encodes a text-protocol storage command (`set`/`add`/`replace`) into `dst`.
+- `pub fun EncodeTextSet(key: String, val: Slice[U8], flags: U32, ttlSec: I64, limits: MemcachedLimits) -> Result[List[U8],MemcachedError]` — Encodes a text-protocol `set` command.
+- `pub fun EncodeTextAdd(key: String, val: Slice[U8], flags: U32, ttlSec: I64, limits: MemcachedLimits) -> Result[List[U8],MemcachedError]` — Encodes a text-protocol `add` command.
+- `pub fun EncodeTextReplace(key: String, val: Slice[U8], flags: U32, ttlSec: I64, limits: MemcachedLimits) -> Result[List[U8],MemcachedError]` — Encodes a text-protocol `replace` command.
+- `pub fun EncodeTextDelete(key: String) -> Result[List[U8],MemcachedError]` — Encodes a text-protocol `delete <key>\r\n` command.
+- `pub fun EncodeTextIncr(key: String, delta: U64) -> Result[List[U8],MemcachedError]` — Encodes a text-protocol `incr <key> <delta>\r\n` command.
+- `pub fun EncodeTextDecr(key: String, delta: U64) -> Result[List[U8],MemcachedError]` — Encodes a text-protocol `decr <key> <delta>\r\n` command.
+- `pub fun EncodeTextFlushAll() -> List[U8]` — Encodes a text-protocol `flush_all\r\n` command.
+- `pub fun EncodeTextQuit() -> List[U8]` — Encodes a text-protocol `quit\r\n` command.
+- `pub fun DecodeTextGet(buf: Slice[U8], limits: MemcachedLimits) -> Result[Option[TextGetResult],MemcachedError]` — Decodes a single-key text-protocol `get`/`gets` reply.
+- `pub fun DecodeTextStore(buf: Slice[U8]) -> Result[Option[TextStoreResult],MemcachedError]` — Decodes a text-protocol storage reply (`STORED`/`NOT_STORED`/`EXISTS`/`NOT_FOUND`).
+- `pub fun DecodeTextDelete(buf: Slice[U8]) -> Result[Option[TextStoreResult],MemcachedError]` — Decodes a text-protocol `delete` reply (`DELETED`/`NOT_FOUND`).
+- `pub fun DecodeTextCounter(buf: Slice[U8]) -> Result[Option[TextCounterResult],MemcachedError]` — Decodes a text-protocol `incr`/`decr` reply (`<u64>` or `NOT_FOUND`).
+- `pub fun DecodeTextFlushAll(buf: Slice[U8]) -> Result[Option[I64],MemcachedError]` — Decodes a text-protocol `flush_all` reply (`OK`).
+
