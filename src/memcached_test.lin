@@ -39,7 +39,10 @@ fun TestKeyValidationBoundariesAndInjections(t: ^testing.Test) {
 	}
 
 	// Reject injection payloads, whitespace, CR, LF, NUL, DEL, and control bytes.
-	let badKeys: List[String] = ["k\r\nflush_all\r\n", "has space", "has\ttab", "has\rcr", "has\nlf", "has\0nul", "\x01ctrl", " space", "\x7Fdel"]
+	let badKeys: List[String] = [
+		"k\r\nflush_all\r\n", "has space", "has\ttab", "has\rcr", "has\nlf", "has\0nul", "\x01ctrl",
+		" space", "\x7Fdel",
+	]
 	for bad in badKeys {
 		match ValidateKey(bad) {
 			.Err(e) => t.Equal(e.kind.ToString(), "invalid key")
@@ -145,10 +148,13 @@ fun TestTextDecodersCrlfLfPartialAndErrors(t: ^testing.Test) {
 	var cut: I64 = 0
 	for cut < partialCount {
 		let partOpt = t.AssertOk(DecodeTextGet(rawCrlf[0..cut], limits))
-		t.Assert(match partOpt {
-			.None => true
-			.Some(_) => false
-		}, "truncated reply must return None")
+		t.Assert(
+			match partOpt {
+				.None => true
+				.Some(_) => false
+			},
+			"truncated reply must return None",
+		)
 		cut += 1
 	}
 
@@ -272,7 +278,17 @@ fun TestBinaryCodecAndAdversarialFrames(t: ^testing.Test) {
 
 	// Binary GET response round-trip (0x81 magic).
 	let resBuf: List[U8] = []
-	t.AssertOk(EncodeBinaryFrameInto(resBuf, BIN_MAGIC_RES, BIN_OP_GET, BIN_STATUS_OK, b"\x00\x00\x00\x2a", b"hello", b"world", 99u32, 12345u64))
+	t.AssertOk(EncodeBinaryFrameInto(
+		resBuf,
+		BIN_MAGIC_RES,
+		BIN_OP_GET,
+		BIN_STATUS_OK,
+		b"\x00\x00\x00\x2a",
+		b"hello",
+		b"world",
+		99u32,
+		12345u64,
+	))
 	match t.AssertOk(DecodeBinaryGetResponse(resBuf.AsSlice(), "hello", 99u32, limits)) {
 		.Some(res) => {
 			t.Equal(res.consumed, resBuf.Len())
@@ -313,13 +329,33 @@ fun TestBinaryCodecAndAdversarialFrames(t: ^testing.Test) {
 	let payload64 = MakeBytes(RepeatByte(b'x', 64))
 	let payload65 = MakeBytes(RepeatByte(b'x', 65))
 	let frame64: List[U8] = []
-	t.AssertOk(EncodeBinaryFrameInto(frame64, BIN_MAGIC_RES, BIN_OP_GET, BIN_STATUS_OK, b"\x00\x00\x00\x00", b"", payload64.AsSlice(), 5u32, 0u64))
+	t.AssertOk(EncodeBinaryFrameInto(
+		frame64,
+		BIN_MAGIC_RES,
+		BIN_OP_GET,
+		BIN_STATUS_OK,
+		b"\x00\x00\x00\x00",
+		b"",
+		payload64.AsSlice(),
+		5u32,
+		0u64,
+	))
 	match t.AssertOk(DecodeBinaryGetResponse(frame64.AsSlice(), "k", 5u32, limits)) {
 		.Some(r) => t.Equal(r.item.value.Len(), 64)
 		.None => t.Assert(false)
 	}
 	let frame65: List[U8] = []
-	t.AssertOk(EncodeBinaryFrameInto(frame65, BIN_MAGIC_RES, BIN_OP_GET, BIN_STATUS_OK, b"\x00\x00\x00\x00", b"", payload65.AsSlice(), 5u32, 0u64))
+	t.AssertOk(EncodeBinaryFrameInto(
+		frame65,
+		BIN_MAGIC_RES,
+		BIN_OP_GET,
+		BIN_STATUS_OK,
+		b"\x00\x00\x00\x00",
+		b"",
+		payload65.AsSlice(),
+		5u32,
+		0u64,
+	))
 	match DecodeBinaryGetResponse(frame65.AsSlice(), "k", 5u32, limits) {
 		.Err(e) => t.Equal(e.kind.ToString(), "limit exceeded")
 		.Ok(_) => t.Assert(false)
@@ -327,7 +363,17 @@ fun TestBinaryCodecAndAdversarialFrames(t: ^testing.Test) {
 
 	// Wrong magic, wrong opcode, wrong opaque rejected.
 	let badMagic: List[U8] = []
-	t.AssertOk(EncodeBinaryFrameInto(badMagic, BIN_MAGIC_REQ, BIN_OP_GET, BIN_STATUS_OK, b"\x00\x00\x00\x00", b"", b"v", 1u32, 0u64))
+	t.AssertOk(EncodeBinaryFrameInto(
+		badMagic,
+		BIN_MAGIC_REQ,
+		BIN_OP_GET,
+		BIN_STATUS_OK,
+		b"\x00\x00\x00\x00",
+		b"",
+		b"v",
+		1u32,
+		0u64,
+	))
 	match DecodeBinaryGetResponse(badMagic.AsSlice(), "k", 1u32, limits) {
 		.Err(e) => t.Equal(e.kind.ToString(), "protocol")
 		.Ok(_) => t.Assert(false)

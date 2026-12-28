@@ -36,7 +36,11 @@ struct TextLineSplit {
 // Rejects bare CR bytes not immediately followed by LF.
 fun FindBoundedLine(buf: Slice[U8], start: I64, maxLineBytes: I64) -> ?LineBounds ! MemcachedError {
 	let n = buf.Len()
-	let limit = if start + maxLineBytes + 2 < n { start + maxLineBytes + 2 } else { n }
+	let limit = if start + maxLineBytes + 2 < n {
+		start + maxLineBytes + 2
+	} else {
+		n
+	}
 	var i = start
 	for i < limit {
 		let b = buf[i]
@@ -97,12 +101,16 @@ fun SplitSpacesStrict(line: Slice[U8]) -> List[TextLineSplit] ! MemcachedError {
 }
 
 fun StartsWithBytes(hay: Slice[U8], prefix: Slice[U8]) -> Bool {
-	if hay.Len() < prefix.Len() { return false }
+	if hay.Len() < prefix.Len() {
+		return false
+	}
 	BytesEqual(hay[0..prefix.Len()], prefix)
 }
 
 fun CheckTextErrorLine(line: Slice[U8]) -> ?MemcachedError {
-	if BytesEqual(line, b"ERROR") { return .Some(MemcachedError.Protocol("ERROR")) }
+	if BytesEqual(line, b"ERROR") {
+		return .Some(MemcachedError.Protocol("ERROR"))
+	}
 	if StartsWithBytes(line, b"CLIENT_ERROR ") {
 		let msg = String.FromBytes(line[13..line.Len()])
 		return .Some(MemcachedError.Protocol("CLIENT_ERROR " + msg))
@@ -147,7 +155,15 @@ pub fun EncodeTextGets(key: String) -> List[U8] ! MemcachedError {
 }
 
 /// Encodes a text-protocol storage command (`set`/`add`/`replace`) into `dst`.
-pub fun EncodeTextStoreInto(dst: List[U8], cmd: Slice[U8], key: String, val: Slice[U8], flags: U32, ttlSec: I64, limits: MemcachedLimits) -> Unit ! MemcachedError {
+pub fun EncodeTextStoreInto(
+	dst: List[U8],
+	cmd: Slice[U8],
+	key: String,
+	val: Slice[U8],
+	flags: U32,
+	ttlSec: I64,
+	limits: MemcachedLimits,
+) -> Unit ! MemcachedError {
 	try ValidateKey(key)
 	try ValidateTtlSec(ttlSec)
 	try ValidateValueLen(val.Len(), limits)
@@ -167,7 +183,13 @@ pub fun EncodeTextStoreInto(dst: List[U8], cmd: Slice[U8], key: String, val: Sli
 }
 
 /// Encodes a text-protocol `set` command.
-pub fun EncodeTextSet(key: String, val: Slice[U8], flags: U32, ttlSec: I64, limits: MemcachedLimits) -> List[U8] ! MemcachedError {
+pub fun EncodeTextSet(
+	key: String,
+	val: Slice[U8],
+	flags: U32,
+	ttlSec: I64,
+	limits: MemcachedLimits,
+) -> List[U8] ! MemcachedError {
 	try ValidateValueLen(val.Len(), limits)
 	let dst = List[U8].WithCapacity(key.Len() + val.Len() + 40)
 	try EncodeTextStoreInto(dst, b"set", key, val, flags, ttlSec, limits)
@@ -175,7 +197,13 @@ pub fun EncodeTextSet(key: String, val: Slice[U8], flags: U32, ttlSec: I64, limi
 }
 
 /// Encodes a text-protocol `add` command.
-pub fun EncodeTextAdd(key: String, val: Slice[U8], flags: U32, ttlSec: I64, limits: MemcachedLimits) -> List[U8] ! MemcachedError {
+pub fun EncodeTextAdd(
+	key: String,
+	val: Slice[U8],
+	flags: U32,
+	ttlSec: I64,
+	limits: MemcachedLimits,
+) -> List[U8] ! MemcachedError {
 	try ValidateValueLen(val.Len(), limits)
 	let dst = List[U8].WithCapacity(key.Len() + val.Len() + 40)
 	try EncodeTextStoreInto(dst, b"add", key, val, flags, ttlSec, limits)
@@ -183,7 +211,13 @@ pub fun EncodeTextAdd(key: String, val: Slice[U8], flags: U32, ttlSec: I64, limi
 }
 
 /// Encodes a text-protocol `replace` command.
-pub fun EncodeTextReplace(key: String, val: Slice[U8], flags: U32, ttlSec: I64, limits: MemcachedLimits) -> List[U8] ! MemcachedError {
+pub fun EncodeTextReplace(
+	key: String,
+	val: Slice[U8],
+	flags: U32,
+	ttlSec: I64,
+	limits: MemcachedLimits,
+) -> List[U8] ! MemcachedError {
 	try ValidateValueLen(val.Len(), limits)
 	let dst = List[U8].WithCapacity(key.Len() + val.Len() + 44)
 	try EncodeTextStoreInto(dst, b"replace", key, val, flags, ttlSec, limits)
@@ -256,7 +290,7 @@ pub fun DecodeTextGet(buf: Slice[U8], limits: MemcachedLimits) -> ?TextGetResult
 		return .Ok(.Some(TextGetResult{ item: .None; consumed: first.nextPos }))
 	}
 	let parts = try SplitSpacesStrict(line)
-	if parts.Len() != 4 && parts.Len() != 5 || !BytesEqual(line[parts[0].start..parts[0].end], b"VALUE") {
+	if (parts.Len() != 4 && parts.Len() != 5) || !BytesEqual(line[parts[0].start..parts[0].end], b"VALUE") {
 		return .Err(MemcachedError.Protocol("malformed VALUE header line"))
 	}
 	let keySlice = line[parts[1].start..parts[1].end]
@@ -287,11 +321,15 @@ pub fun DecodeTextGet(buf: Slice[U8], limits: MemcachedLimits) -> ?TextGetResult
 	}
 
 	let dataStart = first.nextPos
-	if buf.Len() - dataStart <= valueLen { return .Ok(.None) }
+	if buf.Len() - dataStart <= valueLen {
+		return .Ok(.None)
+	}
 	let dataEnd = dataStart + valueLen
 	var afterData = dataEnd
 	if buf[dataEnd] == b'\r' {
-		if buf.Len() <= dataEnd + 1 { return .Ok(.None) }
+		if buf.Len() <= dataEnd + 1 {
+			return .Ok(.None)
+		}
 		if buf[dataEnd + 1] != b'\n' {
 			return .Err(MemcachedError.Protocol("expected CRLF after VALUE payload"))
 		}
@@ -428,6 +466,8 @@ pub fun DecodeTextFlushAll(buf: Slice[U8]) -> ?I64 ! MemcachedError {
 	if let .Some(err) = CheckTextErrorLine(line) {
 		return .Err(err)
 	}
-	if BytesEqual(line, b"OK") { return .Ok(.Some(lb.nextPos)) }
+	if BytesEqual(line, b"OK") {
+		return .Ok(.Some(lb.nextPos))
+	}
 	.Err(MemcachedError.Protocol("unexpected flush_all reply line"))
 }

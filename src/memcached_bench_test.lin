@@ -33,7 +33,7 @@ fun BenchEncodeTextSet(b: ^testing.Bench) {
 	let tick = box 0
 	let sink = box 0
 	b.SetBytes(256)
-	b.Iter(() => {
+	b.Iter { =>
 		let idx = *tick % 4
 		*tick = *tick + 1
 		dst.Clear()
@@ -45,7 +45,7 @@ fun BenchEncodeTextSet(b: ^testing.Bench) {
 				*sink = *sink - 1
 			}
 		}
-	})
+	}
 	b.Keep(*sink)
 }
 
@@ -69,7 +69,7 @@ fun BenchDecodeTextValue(b: ^testing.Bench) {
 	let tick = box 0
 	let sink = box 0
 	b.SetBytes(256)
-	b.Iter(() => {
+	b.Iter { =>
 		let idx = *tick % 4
 		*tick = *tick + 1
 		match DecodeTextGet(frames[idx].AsSlice(), limits) {
@@ -90,7 +90,7 @@ fun BenchDecodeTextValue(b: ^testing.Bench) {
 				*sink = *sink - 1
 			}
 		}
-	})
+	}
 	b.Keep(*sink)
 }
 
@@ -103,11 +103,21 @@ fun BenchEncodeBinarySet(b: ^testing.Bench) {
 	let tick = box 0
 	let sink = box 0
 	b.SetBytes(256)
-	b.Iter(() => {
+	b.Iter { =>
 		let idx = *tick % 4
 		*tick = *tick + 1
 		dst.Clear()
-		match EncodeBinaryStoreInto(dst, BIN_OP_SET, keys[idx], vals[idx].AsSlice(), 42u32, 300, (idx + 1) as U32, 0u64, limits) {
+		match EncodeBinaryStoreInto(
+			dst,
+			BIN_OP_SET,
+			keys[idx],
+			vals[idx].AsSlice(),
+			42u32,
+			300,
+			(idx + 1) as U32,
+			0u64,
+			limits,
+		) {
 			.Ok(_) => {
 				*sink = *sink + dst.Len()
 			}
@@ -115,7 +125,7 @@ fun BenchEncodeBinarySet(b: ^testing.Bench) {
 				*sink = *sink - 1
 			}
 		}
-	})
+	}
 	b.Keep(*sink)
 }
 
@@ -130,14 +140,24 @@ fun BenchDecodeBinaryGet(b: ^testing.Bench) {
 		let f = List[U8].WithCapacity(320)
 		let extras: List[U8] = []
 		AppendU32BE(extras, 42u32)
-		_ = EncodeBinaryFrameInto(f, BIN_MAGIC_RES, BIN_OP_GET, BIN_STATUS_OK, extras.AsSlice(), keys[s].Bytes(), vals[s].AsSlice(), (s + 1) as U32, 987654u64)
+		_ = EncodeBinaryFrameInto(
+			f,
+			BIN_MAGIC_RES,
+			BIN_OP_GET,
+			BIN_STATUS_OK,
+			extras.AsSlice(),
+			keys[s].Bytes(),
+			vals[s].AsSlice(),
+			(s + 1) as U32,
+			987654u64,
+		)
 		frames.Push(f)
 		s += 1
 	}
 	let tick = box 0
 	let sink = box 0
 	b.SetBytes(256)
-	b.Iter(() => {
+	b.Iter { =>
 		let idx = *tick % 4
 		*tick = *tick + 1
 		match DecodeBinaryGetResponse(frames[idx].AsSlice(), keys[idx], (idx + 1) as U32, limits) {
@@ -153,6 +173,6 @@ fun BenchDecodeBinaryGet(b: ^testing.Bench) {
 				*sink = *sink - 1
 			}
 		}
-	})
+	}
 	b.Keep(*sink)
 }

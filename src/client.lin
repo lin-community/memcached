@@ -15,7 +15,9 @@ struct HostPort {
 
 fun ParseHostPort(addr: String) -> HostPort ! MemcachedError {
 	let b = addr.Bytes()
-	if b.Len() == 0 { return .Err(MemcachedError.Protocol("empty server address")) }
+	if b.Len() == 0 {
+		return .Err(MemcachedError.Protocol("empty server address"))
+	}
 	var hostSlice = b
 	var portSlice = b[0..0]
 	if b[0] == b'[' {
@@ -89,8 +91,12 @@ pub fun Connect(addr: String, proto: MemcachedProtocol, limits: MemcachedLimits)
 	if addrs.Len() == 0 {
 		return .Err(MemcachedError.Io("resolve returned no addresses"))
 	}
-	let connectTimeout = if limits.ioTimeoutMs > 0 { time.Duration.FromMillis(limits.ioTimeoutMs) } else { time.Duration.FromMillis(DEFAULT_IO_TIMEOUT_MS) }
-	let opts = net.ConnectOptions{ timeout: connectTimeout; noDelay: true; keepAlive: false }
+	let connectTimeout = if limits.ioTimeoutMs > 0 {
+		time.Duration.FromMillis(limits.ioTimeoutMs)
+	} else {
+		time.Duration.FromMillis(DEFAULT_IO_TIMEOUT_MS)
+	}
+	let opts = net.ConnectConfig{ timeout: connectTimeout; noDelay: true; keepAlive: false }
 	var lastErr = MemcachedError.Io("connect failed")
 	for ip in addrs {
 		let sa = net.SocketAddr.New(ip, hp.port)
@@ -123,7 +129,11 @@ pub fun Connect(addr: String, proto: MemcachedProtocol, limits: MemcachedLimits)
 
 def MemcachedClient {
 	/// Connects using an already-established `net.TcpStream`.
-	pub fun FromStream(stream: net.TcpStream, proto: MemcachedProtocol, limits: MemcachedLimits) -> MemcachedClient ! MemcachedError {
+	pub fun FromStream(
+		stream: net.TcpStream,
+		proto: MemcachedProtocol,
+		limits: MemcachedLimits,
+	) -> MemcachedClient ! MemcachedError {
 		try limits.Validate()
 		.Ok(MemcachedClient{
 			stream: stream
@@ -147,12 +157,16 @@ def MemcachedClient {
 	}
 
 	fun WriteAll(var self, data: Slice[U8]) -> Unit ! MemcachedError {
-		if self.closed { return .Err(MemcachedError.Io("client is closed")) }
+		if self.closed {
+			return .Err(MemcachedError.Io("client is closed"))
+		}
 		var off: I64 = 0
 		for off < data.Len() {
 			match self.stream.Write(data[off..data.Len()]) {
 				.Ok(n) => {
-					if n <= 0 { return .Err(MemcachedError.Io("short zero write to server")) }
+					if n <= 0 {
+						return .Err(MemcachedError.Io("short zero write to server"))
+					}
 					off += n
 				}
 				.Err(e) => return .Err(MapIoError("write failed", e))
@@ -162,12 +176,16 @@ def MemcachedClient {
 	}
 
 	fun ReadMore(var self) -> Unit ! MemcachedError {
-		if self.closed { return .Err(MemcachedError.Io("client is closed")) }
+		if self.closed {
+			return .Err(MemcachedError.Io("client is closed"))
+		}
 		// C5: always Clear() reusable buffer before std.net Read().
 		self.readChunk.Clear()
 		match self.stream.Read(self.readChunk, READ_CHUNK_SIZE) {
 			.Ok(n) => {
-				if n == 0 { return .Err(MemcachedError.Io("connection closed by peer")) }
+				if n == 0 {
+					return .Err(MemcachedError.Io("connection closed by peer"))
+				}
 				// Guard unbounded receive buffer growth from runaway peers.
 				let maxRecv = self.limits.maxValueBytes + 4096
 				if self.recvBuf.Len() + self.readChunk.Len() > maxRecv {
@@ -180,8 +198,18 @@ def MemcachedClient {
 		}
 	}
 
-	fun Store(var self, textCmd: Slice[U8], binOp: U8, key: String, val: Slice[U8], flags: U32, ttlSec: I64) -> Unit ! MemcachedError {
-		if self.closed { return .Err(MemcachedError.Io("client is closed")) }
+	fun Store(
+		var self,
+		textCmd: Slice[U8],
+		binOp: U8,
+		key: String,
+		val: Slice[U8],
+		flags: U32,
+		ttlSec: I64,
+	) -> Unit ! MemcachedError {
+		if self.closed {
+			return .Err(MemcachedError.Io("client is closed"))
+		}
 		match self.proto {
 			.Text => {
 				self.sendBuf.Clear()
@@ -231,7 +259,9 @@ def MemcachedClient {
 
 	/// Retrieves a stored item by key. Returns `.NotFound` when the key does not exist.
 	pub fun Get(var self, key: String) -> MemcachedItem ! MemcachedError {
-		if self.closed { return .Err(MemcachedError.Io("client is closed")) }
+		if self.closed {
+			return .Err(MemcachedError.Io("client is closed"))
+		}
 		match self.proto {
 			.Text => {
 				self.sendBuf.Clear()
@@ -271,7 +301,11 @@ def MemcachedClient {
 							return .Err(MemcachedError.Protocol("binary GET response must carry 4-byte flags extra"))
 						}
 						let flags = ReadU32BE(frame.extras.AsSlice(), 0)
-						let keyStr = if frame.key.Len() > 0 { String.FromBytes(frame.key.AsSlice()) } else { key }
+						let keyStr = if frame.key.Len() > 0 {
+							String.FromBytes(frame.key.AsSlice())
+						} else {
+							key
+						}
 						return .Ok(MemcachedItem{
 							key: keyStr
 							value: frame.value
@@ -303,7 +337,9 @@ def MemcachedClient {
 
 	/// Deletes `key`. Returns `.NotFound` if the key does not exist.
 	pub fun Delete(var self, key: String) -> Unit ! MemcachedError {
-		if self.closed { return .Err(MemcachedError.Io("client is closed")) }
+		if self.closed {
+			return .Err(MemcachedError.Io("client is closed"))
+		}
 		match self.proto {
 			.Text => {
 				let req = try EncodeTextDelete(key)
@@ -348,16 +384,24 @@ def MemcachedClient {
 	}
 
 	fun CounterOp(var self, isIncr: Bool, key: String, delta: U64) -> U64 ! MemcachedError {
-		if self.closed { return .Err(MemcachedError.Io("client is closed")) }
+		if self.closed {
+			return .Err(MemcachedError.Io("client is closed"))
+		}
 		match self.proto {
 			.Text => {
-				let req = if isIncr { try EncodeTextIncr(key, delta) } else { try EncodeTextDecr(key, delta) }
+				let req = if isIncr {
+					try EncodeTextIncr(key, delta)
+				} else {
+					try EncodeTextDecr(key, delta)
+				}
 				try self.WriteAll(req.AsSlice())
 				for true {
 					let resOpt = try DecodeTextCounterOrMiss(self.recvBuf.AsSlice())
 					if let .Some(res) = resOpt {
 						ConsumeBufferPrefix(self.recvBuf, res.consumed)
-						if !res.found { return .Err(MemcachedError.NotFound("key not found")) }
+						if !res.found {
+							return .Err(MemcachedError.NotFound("key not found"))
+						}
 						return .Ok(res.value)
 					}
 					try self.ReadMore()
@@ -366,7 +410,11 @@ def MemcachedClient {
 			}
 			.Binary => {
 				let op = self.AllocOpaque()
-				let opcode = if isIncr { BIN_OP_INCREMENT } else { BIN_OP_DECREMENT }
+				let opcode = if isIncr {
+					BIN_OP_INCREMENT
+				} else {
+					BIN_OP_DECREMENT
+				}
 				let req = try EncodeBinaryCounter(opcode, key, delta, 0u64, BIN_EXP_NO_CREATE, op)
 				try self.WriteAll(req.AsSlice())
 				for true {
@@ -406,7 +454,9 @@ def MemcachedClient {
 
 	/// Invalidates all existing items on the server.
 	pub fun FlushAll(var self) -> Unit ! MemcachedError {
-		if self.closed { return .Err(MemcachedError.Io("client is closed")) }
+		if self.closed {
+			return .Err(MemcachedError.Io("client is closed"))
+		}
 		match self.proto {
 			.Text => {
 				let req = EncodeTextFlushAll()
@@ -449,7 +499,9 @@ def MemcachedClient {
 
 	/// Sends a `QUIT` command and closes the underlying connection.
 	pub fun Quit(var self) -> Unit ! MemcachedError {
-		if self.closed { return .Ok(.()) }
+		if self.closed {
+			return .Ok(.())
+		}
 		let req = match self.proto {
 			.Text => EncodeTextQuit()
 			.Binary => EncodeBinaryQuit(self.AllocOpaque())
