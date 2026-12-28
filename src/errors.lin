@@ -1,5 +1,8 @@
 //! Core types, structured errors, strict key validation, and wire helpers for Memcached.
 
+import core.bits
+import core.mem
+
 pub const MAX_KEY_BYTES: I64 = 250
 pub const DEFAULT_MAX_VALUE_BYTES: I64 = 1048576
 pub const DEFAULT_IO_TIMEOUT_MS: I64 = 5000
@@ -201,12 +204,32 @@ pub fun AppendU64BE(dst: List[U8], v: U64) {
 /// Reads an unsigned 16-bit integer in big-endian byte order at `off`.
 @NoGC
 pub fun ReadU16BE(src: Slice[U8], off: I64) -> U16 {
+	if off >= 0 && off <= src.Len() && src.Len() - off >= 2 {
+		// SAFETY: subtraction bound guarantees 2 readable bytes at `off`.
+		let raw = fixed (src) {
+			unsafe {
+				let p = src.AsPtr() as *U8
+				mem.ReadUnaligned[U16]((p + off) as *U16)
+			}
+		}
+		return bits.SwapBytes16(raw)
+	}
 	((src[off] as U16) << 8u16) | (src[off + 1] as U16)
 }
 
 /// Reads an unsigned 32-bit integer in big-endian byte order at `off`.
 @NoGC
 pub fun ReadU32BE(src: Slice[U8], off: I64) -> U32 {
+	if off >= 0 && off <= src.Len() && src.Len() - off >= 4 {
+		// SAFETY: subtraction bound guarantees 4 readable bytes at `off`.
+		let raw = fixed (src) {
+			unsafe {
+				let p = src.AsPtr() as *U8
+				mem.ReadUnaligned[U32]((p + off) as *U32)
+			}
+		}
+		return bits.SwapBytes32(raw)
+	}
 	((src[off] as U32) << 24u32) | ((src[off + 1] as U32) << 16u32) |
 		((src[off + 2] as U32) << 8u32) | (src[off + 3] as U32)
 }
@@ -214,6 +237,16 @@ pub fun ReadU32BE(src: Slice[U8], off: I64) -> U32 {
 /// Reads an unsigned 64-bit integer in big-endian byte order at `off`.
 @NoGC
 pub fun ReadU64BE(src: Slice[U8], off: I64) -> U64 {
+	if off >= 0 && off <= src.Len() && src.Len() - off >= 8 {
+		// SAFETY: subtraction bound guarantees 8 readable bytes at `off`.
+		let raw = fixed (src) {
+			unsafe {
+				let p = src.AsPtr() as *U8
+				mem.ReadUnaligned[U64]((p + off) as *U64)
+			}
+		}
+		return bits.SwapBytes64(raw)
+	}
 	let hi = ReadU32BE(src, off) as U64
 	let lo = ReadU32BE(src, off + 4) as U64
 	(hi << 32u64) | lo
@@ -281,31 +314,38 @@ pub fun ParseNonNegI64AsciiStrict(src: Slice[U8]) -> ?I64 {
 /// Returns true if two byte slices are equal.
 @NoGC
 pub fun BytesEqual(a: Slice[U8], b: Slice[U8]) -> Bool {
-	if a.Len() != b.Len() {
+	let n = a.Len()
+	if n != b.Len() {
 		return false
 	}
-	var i: I64 = 0
-	for i < a.Len() {
-		if a[i] != b[i] {
-			return false
-		}
-		i += 1
+	if n == 0 {
+		return true
 	}
-	true
+	// SAFETY: both slices have exact length `n > 0` and are pinned for the comparison.
+	fixed (a, b) {
+		unsafe {
+			mem.Equal(a.AsPtr() as *U8, b.AsPtr() as *U8, n)
+		}
+	}
 }
 
-/// Shifts a byte buffer left by dropping the first `count` bytes.
+/// Shifts a byte buffer left in-place by dropping the first `count` bytes.
 pub fun ConsumeBufferPrefix(buf: List[U8], count: I64) {
 	if count <= 0 {
 		return
 	}
-	if count >= buf.Len() {
+	let n = buf.Len()
+	if count >= n {
 		buf.Clear()
 		return
 	}
-	let remaining = buf.Len() - count
-	let tmp = List[U8].WithCapacity(remaining)
-	tmp.AppendSlice(buf.AsSlice()[count..buf.Len()])
-	buf.Clear()
-	buf.AppendSlice(tmp.AsSlice())
+	let remaining = n - count
+	// SAFETY: `0 < count < n`, `remaining = n - count`, mem.Move handles overlapping shift.
+	fixed (buf) {
+		unsafe {
+			let p = buf.AsPtr() as *U8
+			mem.Move(p, p + count, remaining)
+			buf.SetLen(remaining)
+		}
+	}
 }

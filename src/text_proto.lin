@@ -32,11 +32,20 @@ struct TextLineSplit {
 	end: I64
 }
 
+struct ValueHeaderSplits {
+	parts: Array[TextLineSplit, 5]
+	count: I64
+}
+
 // Finds a line ending with CRLF or LF starting at `start`, bounded by `MAX_TEXT_LINE_BYTES`.
 // Rejects bare CR bytes not immediately followed by LF.
 fun FindBoundedLine(buf: Slice[U8], start: I64, maxLineBytes: I64) -> ?LineBounds ! MemcachedError {
 	let n = buf.Len()
-	let limit = if start + maxLineBytes + 2 < n {
+	if start < 0 || start >= n {
+		return .Ok(.None)
+	}
+	let rem = n - start
+	let limit = if maxLineBytes >= 0 && rem > maxLineBytes && rem - maxLineBytes > 2 {
 		start + maxLineBytes + 2
 	} else {
 		n
@@ -48,7 +57,7 @@ fun FindBoundedLine(buf: Slice[U8], start: I64, maxLineBytes: I64) -> ?LineBound
 			return .Err(MemcachedError.Protocol("unexpected NUL byte in text reply"))
 		}
 		if b == b'\r' {
-			if i + 1 >= n {
+			if n - i <= 1 {
 				// Might receive LF in the next chunk.
 				if i - start > maxLineBytes {
 					return .Err(MemcachedError.LimitExceeded("text protocol line exceeds limit"))
@@ -77,8 +86,15 @@ fun FindBoundedLine(buf: Slice[U8], start: I64, maxLineBytes: I64) -> ?LineBound
 	.Ok(.None)
 }
 
-fun SplitSpacesStrict(line: Slice[U8]) -> List[TextLineSplit] ! MemcachedError {
-	let parts: List[TextLineSplit] = []
+fun SplitValueHeaderStrict(line: Slice[U8]) -> ValueHeaderSplits ! MemcachedError {
+	var parts: Array[TextLineSplit, 5] = [
+		TextLineSplit{ start: 0; end: 0 },
+		TextLineSplit{ start: 0; end: 0 },
+		TextLineSplit{ start: 0; end: 0 },
+		TextLineSplit{ start: 0; end: 0 },
+		TextLineSplit{ start: 0; end: 0 },
+	]
+	var count: I64 = 0
 	var i: I64 = 0
 	let n = line.Len()
 	for i < n {
@@ -89,7 +105,11 @@ fun SplitSpacesStrict(line: Slice[U8]) -> List[TextLineSplit] ! MemcachedError {
 		for i < n && line[i] != b' ' {
 			i += 1
 		}
-		parts.Push(TextLineSplit{ start: start; end: i })
+		if count >= 5 {
+			return .Err(MemcachedError.Protocol("malformed VALUE header line"))
+		}
+		parts[count] = TextLineSplit{ start: start; end: i }
+		count += 1
 		if i < n && line[i] == b' ' {
 			i += 1
 			if i == n {
@@ -97,7 +117,7 @@ fun SplitSpacesStrict(line: Slice[U8]) -> List[TextLineSplit] ! MemcachedError {
 			}
 		}
 	}
-	.Ok(parts)
+	.Ok(ValueHeaderSplits{ parts: parts; count: count })
 }
 
 fun StartsWithBytes(hay: Slice[U8], prefix: Slice[U8]) -> Bool {
@@ -289,22 +309,22 @@ pub fun DecodeTextGet(buf: Slice[U8], limits: MemcachedLimits) -> ?TextGetResult
 	if BytesEqual(line, b"END") {
 		return .Ok(.Some(TextGetResult{ item: .None; consumed: first.nextPos }))
 	}
-	let parts = try SplitSpacesStrict(line)
-	if (parts.Len() != 4 && parts.Len() != 5) || !BytesEqual(line[parts[0].start..parts[0].end], b"VALUE") {
+	let sp = try SplitValueHeaderStrict(line)
+	if (sp.count != 4 && sp.count != 5) || !BytesEqual(line[sp.parts[0].start..sp.parts[0].end], b"VALUE") {
 		return .Err(MemcachedError.Protocol("malformed VALUE header line"))
 	}
-	let keySlice = line[parts[1].start..parts[1].end]
+	let keySlice = line[sp.parts[1].start..sp.parts[1].end]
 	if !ValidateKeyBytes(keySlice) {
 		return .Err(MemcachedError.Protocol("invalid key in VALUE reply"))
 	}
-	let flagsU64 = match ParseU64AsciiStrict(line[parts[2].start..parts[2].end]) {
+	let flagsU64 = match ParseU64AsciiStrict(line[sp.parts[2].start..sp.parts[2].end]) {
 		.Some(v) => v
 		.None => return .Err(MemcachedError.Protocol("invalid flags in VALUE reply"))
 	}
 	if flagsU64 > 4294967295u64 {
 		return .Err(MemcachedError.Protocol("flags overflow in VALUE reply"))
 	}
-	let valueLen = match ParseNonNegI64AsciiStrict(line[parts[3].start..parts[3].end]) {
+	let valueLen = match ParseNonNegI64AsciiStrict(line[sp.parts[3].start..sp.parts[3].end]) {
 		.Some(v) => v
 		.None => return .Err(MemcachedError.Protocol("invalid byte length in VALUE reply"))
 	}
@@ -313,8 +333,8 @@ pub fun DecodeTextGet(buf: Slice[U8], limits: MemcachedLimits) -> ?TextGetResult
 		return .Err(MemcachedError.LimitExceeded("declared VALUE length exceeds maxValueBytes"))
 	}
 	var cas: U64 = 0u64
-	if parts.Len() == 5 {
-		cas = match ParseU64AsciiStrict(line[parts[4].start..parts[4].end]) {
+	if sp.count == 5 {
+		cas = match ParseU64AsciiStrict(line[sp.parts[4].start..sp.parts[4].end]) {
 			.Some(v) => v
 			.None => return .Err(MemcachedError.Protocol("invalid CAS token in VALUE reply"))
 		}

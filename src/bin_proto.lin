@@ -328,8 +328,19 @@ pub fun DecodeBinaryHeader(buf: Slice[U8], expectMagic: U8) -> ?BinaryHeader ! M
 	}))
 }
 
-/// Decodes a complete binary frame, enforcing `limits.maxValueBytes` BEFORE waiting or allocating.
-pub fun DecodeBinaryFrame(buf: Slice[U8], expectMagic: U8, limits: MemcachedLimits) -> ?BinaryFrame ! MemcachedError {
+struct BinaryFrameSlices {
+	header: BinaryHeader
+	extrasStart: I64
+	keyStart: I64
+	valStart: I64
+	totalLen: I64
+}
+
+fun DecodeBinaryFrameSlices(
+	buf: Slice[U8],
+	expectMagic: U8,
+	limits: MemcachedLimits,
+) -> ?BinaryFrameSlices ! MemcachedError {
 	try limits.Validate()
 	let hdrOpt = try DecodeBinaryHeader(buf, expectMagic)
 	let hdr = match hdrOpt {
@@ -352,33 +363,50 @@ pub fun DecodeBinaryFrame(buf: Slice[U8], expectMagic: U8, limits: MemcachedLimi
 		return .Err(MemcachedError.LimitExceeded("declared binary value length exceeds maxValueBytes"))
 	}
 
-	let totalLen = BIN_HEADER_LEN + bodyLen
-	if buf.Len() < totalLen {
+	if buf.Len() < BIN_HEADER_LEN || buf.Len() - BIN_HEADER_LEN < bodyLen {
 		return .Ok(.None)
 	}
-
+	let totalLen = BIN_HEADER_LEN + bodyLen
 	let extrasStart = BIN_HEADER_LEN
 	let keyStart = extrasStart + extrasLen
 	let valStart = keyStart + keyLen
+	.Ok(.Some(BinaryFrameSlices{
+		header: hdr
+		extrasStart: extrasStart
+		keyStart: keyStart
+		valStart: valStart
+		totalLen: totalLen
+	}))
+}
 
+/// Decodes a complete binary frame, enforcing `limits.maxValueBytes` BEFORE waiting or allocating.
+pub fun DecodeBinaryFrame(buf: Slice[U8], expectMagic: U8, limits: MemcachedLimits) -> ?BinaryFrame ! MemcachedError {
+	let fsOpt = try DecodeBinaryFrameSlices(buf, expectMagic, limits)
+	let fs = match fsOpt {
+		.Some(s) => s
+		.None => return .Ok(.None)
+	}
+	let extrasLen = fs.keyStart - fs.extrasStart
+	let keyLen = fs.valStart - fs.keyStart
+	let valueLen = fs.totalLen - fs.valStart
 	let extras = List[U8].WithCapacity(extrasLen)
 	if extrasLen > 0 {
-		extras.AppendSlice(buf[extrasStart..keyStart])
+		extras.AppendSlice(buf[fs.extrasStart..fs.keyStart])
 	}
 	let key = List[U8].WithCapacity(keyLen)
 	if keyLen > 0 {
-		key.AppendSlice(buf[keyStart..valStart])
+		key.AppendSlice(buf[fs.keyStart..fs.valStart])
 	}
 	let value = List[U8].WithCapacity(valueLen)
 	if valueLen > 0 {
-		value.AppendSlice(buf[valStart..totalLen])
+		value.AppendSlice(buf[fs.valStart..fs.totalLen])
 	}
 	.Ok(.Some(BinaryFrame{
-		header: hdr
+		header: fs.header
 		extras: extras
 		key: key
 		value: value
-		consumed: totalLen
+		consumed: fs.totalLen
 	}))
 }
 
@@ -417,37 +445,42 @@ pub fun DecodeBinaryGetResponse(
 	expectOpaque: U32,
 	limits: MemcachedLimits,
 ) -> ?BinaryGetResult ! MemcachedError {
-	let frameOpt = try DecodeBinaryFrame(buf, BIN_MAGIC_RES, limits)
-	let frame = match frameOpt {
+	let fsOpt = try DecodeBinaryFrameSlices(buf, BIN_MAGIC_RES, limits)
+	let fs = match fsOpt {
 		.Some(f) => f
 		.None => return .Ok(.None)
 	}
-	if frame.header.opcode != BIN_OP_GET {
+	if fs.header.opcode != BIN_OP_GET {
 		return .Err(MemcachedError.Protocol("unexpected binary opcode in GET response"))
 	}
-	if frame.header.opaque != expectOpaque {
+	if fs.header.opaque != expectOpaque {
 		return .Err(MemcachedError.Protocol("mismatched binary opaque in GET response"))
 	}
-	if frame.header.vbucketOrStatus != BIN_STATUS_OK {
-		let msg = String.FromBytes(frame.value.AsSlice())
-		return .Err(BinaryStatusToError(frame.header.vbucketOrStatus, msg))
+	if fs.header.vbucketOrStatus != BIN_STATUS_OK {
+		let msg = String.FromBytes(buf[fs.valStart..fs.totalLen])
+		return .Err(BinaryStatusToError(fs.header.vbucketOrStatus, msg))
 	}
-	if frame.extras.Len() != 4 {
+	if fs.keyStart - fs.extrasStart != 4 {
 		return .Err(MemcachedError.Protocol("binary GET response must carry 4-byte flags extra"))
 	}
-	let flags = ReadU32BE(frame.extras.AsSlice(), 0)
-	let keyStr = if frame.key.Len() > 0 {
-		String.FromBytes(frame.key.AsSlice())
+	let flags = ReadU32BE(buf, fs.extrasStart)
+	let keyStr = if fs.valStart > fs.keyStart {
+		String.FromBytes(buf[fs.keyStart..fs.valStart])
 	} else {
 		reqKey
 	}
+	let valueLen = fs.totalLen - fs.valStart
+	let value = List[U8].WithCapacity(valueLen)
+	if valueLen > 0 {
+		value.AppendSlice(buf[fs.valStart..fs.totalLen])
+	}
 	let item = MemcachedItem{
 		key: keyStr
-		value: frame.value
+		value: value
 		flags: flags
-		cas: frame.header.cas
+		cas: fs.header.cas
 	}
-	.Ok(.Some(BinaryGetResult{ item: item; consumed: frame.consumed }))
+	.Ok(.Some(BinaryGetResult{ item: item; consumed: fs.totalLen }))
 }
 
 /// Decodes a binary status-only response (`SET`/`ADD`/`REPLACE`/`DELETE`/`FLUSH`).
@@ -457,22 +490,22 @@ pub fun DecodeBinaryStatusResponse(
 	expectOpaque: U32,
 	limits: MemcachedLimits,
 ) -> ?I64 ! MemcachedError {
-	let frameOpt = try DecodeBinaryFrame(buf, BIN_MAGIC_RES, limits)
-	let frame = match frameOpt {
+	let fsOpt = try DecodeBinaryFrameSlices(buf, BIN_MAGIC_RES, limits)
+	let fs = match fsOpt {
 		.Some(f) => f
 		.None => return .Ok(.None)
 	}
-	if frame.header.opcode != expectOpcode {
+	if fs.header.opcode != expectOpcode {
 		return .Err(MemcachedError.Protocol("unexpected binary opcode in response"))
 	}
-	if frame.header.opaque != expectOpaque {
+	if fs.header.opaque != expectOpaque {
 		return .Err(MemcachedError.Protocol("mismatched binary opaque in response"))
 	}
-	if frame.header.vbucketOrStatus != BIN_STATUS_OK {
-		let msg = String.FromBytes(frame.value.AsSlice())
-		return .Err(BinaryStatusToError(frame.header.vbucketOrStatus, msg))
+	if fs.header.vbucketOrStatus != BIN_STATUS_OK {
+		let msg = String.FromBytes(buf[fs.valStart..fs.totalLen])
+		return .Err(BinaryStatusToError(fs.header.vbucketOrStatus, msg))
 	}
-	.Ok(.Some(frame.consumed))
+	.Ok(.Some(fs.totalLen))
 }
 
 /// Decodes a binary `INCREMENT`/`DECREMENT` response (8-byte big-endian counter value).
@@ -482,24 +515,24 @@ pub fun DecodeBinaryCounterResponse(
 	expectOpaque: U32,
 	limits: MemcachedLimits,
 ) -> ?BinaryCounterResult ! MemcachedError {
-	let frameOpt = try DecodeBinaryFrame(buf, BIN_MAGIC_RES, limits)
-	let frame = match frameOpt {
+	let fsOpt = try DecodeBinaryFrameSlices(buf, BIN_MAGIC_RES, limits)
+	let fs = match fsOpt {
 		.Some(f) => f
 		.None => return .Ok(.None)
 	}
-	if frame.header.opcode != expectOpcode {
+	if fs.header.opcode != expectOpcode {
 		return .Err(MemcachedError.Protocol("unexpected binary opcode in counter response"))
 	}
-	if frame.header.opaque != expectOpaque {
+	if fs.header.opaque != expectOpaque {
 		return .Err(MemcachedError.Protocol("mismatched binary opaque in counter response"))
 	}
-	if frame.header.vbucketOrStatus != BIN_STATUS_OK {
-		let msg = String.FromBytes(frame.value.AsSlice())
-		return .Err(BinaryStatusToError(frame.header.vbucketOrStatus, msg))
+	if fs.header.vbucketOrStatus != BIN_STATUS_OK {
+		let msg = String.FromBytes(buf[fs.valStart..fs.totalLen])
+		return .Err(BinaryStatusToError(fs.header.vbucketOrStatus, msg))
 	}
-	if frame.value.Len() != 8 {
+	if fs.totalLen - fs.valStart != 8 {
 		return .Err(MemcachedError.Protocol("binary counter response must carry 8-byte value"))
 	}
-	let counter = ReadU64BE(frame.value.AsSlice(), 0)
-	.Ok(.Some(BinaryCounterResult{ value: counter; cas: frame.header.cas; consumed: frame.consumed }))
+	let counter = ReadU64BE(buf, fs.valStart)
+	.Ok(.Some(BinaryCounterResult{ value: counter; cas: fs.header.cas; consumed: fs.totalLen }))
 }
