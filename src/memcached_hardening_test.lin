@@ -1,0 +1,134 @@
+//! Adversarial CRLF/smuggling, line-length limit, and truncated-frame boundary tests for `memcached`.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Test
+fun TestTextSmugglingCrlfNulAndLineLimitDefenses(t: ^testing.Test) {
+	let limits = MemcachedLimits{ maxValueBytes: 128; ioTimeoutMs: 5000 }
+
+	// 1. Oversized text reply line (> MAX_TEXT_LINE_BYTES = 1024) fails closed even without newline.
+	let longLine = List[U8].WithCapacity(MAX_TEXT_LINE_BYTES + 16)
+	var i: I64 = 0
+	for i < MAX_TEXT_LINE_BYTES + 8 {
+		longLine.Push(b'A')
+		i += 1
+	}
+	match DecodeTextStore(longLine.AsSlice()) {
+		.Err(e) => t.Equal(e.kind.ToString(), "limit exceeded")
+		.Ok(_) => t.Assert(false, "oversized text line must fail closed")
+	}
+
+	// 2. NUL byte inside text reply line rejected.
+	match DecodeTextStore(b"STOR\x00ED\r\n") {
+		.Err(e) => t.Equal(e.kind.ToString(), "protocol")
+		.Ok(_) => t.Assert(false, "NUL byte in text reply must fail")
+	}
+
+	// 3. Smuggled second VALUE block in single-key GET response rejected (must be END).
+	let smuggled = b"VALUE k1 0 2\r\nhi\r\nVALUE k2 0 2\r\nno\r\nEND\r\n"
+	match DecodeTextGet(smuggled, limits) {
+		.Err(e) => t.Equal(e.kind.ToString(), "protocol")
+		.Ok(_) => t.Assert(false, "smuggled second VALUE must be rejected")
+	}
+
+	// 4. Bare CR after VALUE payload rejected.
+	let bareCrPayload = b"VALUE k1 0 2\r\nhi\rXEND\r\n"
+	match DecodeTextGet(bareCrPayload, limits) {
+		.Err(e) => t.Equal(e.kind.ToString(), "protocol")
+		.Ok(_) => t.Assert(false, "bare CR after payload must fail")
+	}
+
+	// 5. Extra/trailing spaces in VALUE header rejected.
+	match DecodeTextGet(b"VALUE  k1 0 2\r\nhi\r\nEND\r\n", limits) {
+		.Err(e) => t.Equal(e.kind.ToString(), "protocol")
+		.Ok(_) => t.Assert(false, "double space in VALUE header must fail")
+	}
+	match DecodeTextGet(b"VALUE k1 0 2 \r\nhi\r\nEND\r\n", limits) {
+		.Err(e) => t.Equal(e.kind.ToString(), "protocol")
+		.Ok(_) => t.Assert(false, "trailing space in VALUE header must fail")
+	}
+
+	// 6. Negative or overflowing flags/length in VALUE header rejected.
+	match DecodeTextGet(b"VALUE k1 4294967296 2\r\nhi\r\nEND\r\n", limits) {
+		.Err(e) => t.Equal(e.kind.ToString(), "protocol")
+		.Ok(_) => t.Assert(false, "flags > U32::MAX must fail")
+	}
+	match DecodeTextGet(b"VALUE k1 0 -1\r\n\r\nEND\r\n", limits) {
+		.Err(e) => t.Equal(e.kind.ToString(), "protocol")
+		.Ok(_) => t.Assert(false, "negative VALUE length must fail")
+	}
+}
+
+@Test
+fun TestBinaryTruncatedHeaderAndMalformedPayloadBoundaries(t: ^testing.Test) {
+	let limits = MemcachedLimits{ maxValueBytes: 128; ioTimeoutMs: 5000 }
+
+	// 1. Truncated binary header at every byte boundary 0..23 returns .Ok(.None) cleanly.
+	let hdrBuf: List[U8] = []
+	EncodeBinaryHeaderInto(hdrBuf, BinaryHeader{
+		magic: BIN_MAGIC_RES
+		opcode: BIN_OP_GET
+		keyLen: 0u16
+		extrasLen: 4u8
+		dataType: 0u8
+		vbucketOrStatus: BIN_STATUS_OK
+		bodyLen: 4u32
+		opaque: 1u32
+		cas: 0u64
+	})
+	var cut: I64 = 0
+	for cut < BIN_HEADER_LEN {
+		let opt = t.AssertOk(DecodeBinaryHeader(hdrBuf.AsSlice()[0..cut], BIN_MAGIC_RES))
+		t.Assert(match opt {
+			.None => true
+			.Some(_) => false
+		})
+		cut += 1
+	}
+
+	// 2. Non-zero dataType rejected.
+	let badDt: List[U8] = []
+	EncodeBinaryHeaderInto(badDt, BinaryHeader{
+		magic: BIN_MAGIC_RES
+		opcode: BIN_OP_GET
+		keyLen: 0u16
+		extrasLen: 0u8
+		dataType: 1u8
+		vbucketOrStatus: BIN_STATUS_OK
+		bodyLen: 0u32
+		opaque: 1u32
+		cas: 0u64
+	})
+	match DecodeBinaryHeader(badDt.AsSlice(), BIN_MAGIC_RES) {
+		.Err(e) => t.Equal(e.kind.ToString(), "protocol")
+		.Ok(_) => t.Assert(false, "non-zero dataType must fail")
+	}
+
+	// 3. Binary GET response with wrong extrasLen != 4 rejected.
+	let badExtras: List[U8] = []
+	t.AssertOk(EncodeBinaryFrameInto(badExtras, BIN_MAGIC_RES, BIN_OP_GET, BIN_STATUS_OK, b"\x00\x00", b"", b"ok", 7u32, 0u64))
+	match DecodeBinaryGetResponse(badExtras.AsSlice(), "k", 7u32, limits) {
+		.Err(e) => t.Equal(e.kind.ToString(), "protocol")
+		.Ok(_) => t.Assert(false, "binary GET with 2-byte extras must fail")
+	}
+
+	// 4. Binary counter response with payload length != 8 rejected.
+	let badCounter: List[U8] = []
+	t.AssertOk(EncodeBinaryFrameInto(
+		badCounter,
+		BIN_MAGIC_RES,
+		BIN_OP_INCREMENT,
+		BIN_STATUS_OK,
+		b"",
+		b"",
+		b"\x00\x00\x00\x01",
+		9u32,
+		0u64,
+	))
+	match DecodeBinaryCounterResponse(badCounter.AsSlice(), BIN_OP_INCREMENT, 9u32, limits) {
+		.Err(e) => t.Equal(e.kind.ToString(), "protocol")
+		.Ok(_) => t.Assert(false, "binary counter with 4-byte payload must fail")
+	}
+}

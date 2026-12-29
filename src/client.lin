@@ -186,9 +186,13 @@ def MemcachedClient {
 				if n == 0 {
 					return .Err(MemcachedError.Io("connection closed by peer"))
 				}
-				// Guard unbounded receive buffer growth from runaway peers.
-				let maxRecv = self.limits.maxValueBytes + 4096
-				if self.recvBuf.Len() + self.readChunk.Len() > maxRecv {
+				// Guard unbounded receive buffer growth from runaway peers (overflow-safe).
+				let maxRecv = if self.limits.maxValueBytes > I64.MAX - 4096 {
+					I64.MAX
+				} else {
+					self.limits.maxValueBytes + 4096
+				}
+				if self.readChunk.Len() > maxRecv || self.recvBuf.Len() > maxRecv - self.readChunk.Len() {
 					return .Err(MemcachedError.LimitExceeded("response buffer exceeds limit"))
 				}
 				self.recvBuf.AppendSlice(self.readChunk.AsSlice())
