@@ -1,0 +1,1130 @@
+//! `smart-socket` framing protocols (Binary 24B header & ASCII Text), `SharedBytes` multi-get
+//! batching, and `CustomTransport` TLS hook for Memcached.
+
+@file:When(BuildTarget.HAS_NET)
+
+import core.atomic
+import smart_socket
+import std.net
+import std.sync
+import std.time
+import std.tls
+
+/// Decoded ASCII text protocol frame for `smart_socket.Protocol[MemcachedTextFrame]`.
+pub enum MemcachedTextFrame {
+	Line(String)
+	Value(MemcachedItem)
+	End
+	StoreCmd {
+		cmd: String
+		key: String
+		flags: U32
+		ttlSec: I64
+		value: List[U8]
+	}
+	Error(String)
+}
+
+/// Unified Memcached wire frame carrying either a Binary (24B header) or ASCII Text frame.
+pub enum MemcachedFrame {
+	Binary(BinaryFrame)
+	Text(MemcachedTextFrame)
+}
+
+fun MapMemcachedErrorToSocket(err: MemcachedError) -> smart_socket.SocketError {
+	let kind: smart_socket.SocketErrorKind = match err.kind {
+		.LimitExceeded => .LimitExceeded
+		.Timeout => .Timeout
+		.Io => .Io
+		.InvalidKey => .InvalidInput
+		_ => .Protocol
+	}
+	smart_socket.SocketError.New(kind, err.message)
+}
+
+fun MapSocketErrorToMemcached(err: smart_socket.SocketError) -> MemcachedError {
+	match err.kind {
+		.Timeout => MemcachedError.Timeout(err.message)
+		.LimitExceeded => MemcachedError.LimitExceeded(err.message)
+		.InvalidInput => MemcachedError.InvalidKey(err.message)
+		.Protocol => MemcachedError.Protocol(err.message)
+		_ => MemcachedError.Io(err.message)
+	}
+}
+
+/// Zero-copy 24-byte Memcached binary header length-field probe directly on `smart_socket.ReadBuffer`.
+///
+/// Validates magic, `dataType`, `keyLen`, `bodyLen >= extrasLen + keyLen`, and `limits.maxValueBytes`
+/// BEFORE waiting for the full body or allocating any payload buffer.
+///
+/// - `.Ok(.None)`: incomplete header or body (read cursor unchanged).
+/// - `.Ok(.Some((header, totalFrameBytes)))`: complete frame ready to slice and consume.
+/// - `.Err(SocketError)`: malformed header or payload length exceeding `limits.maxValueBytes`.
+pub fun PeekBinaryHeaderLengthField(
+	buf: smart_socket.ReadBuffer,
+	expectMagic: U8,
+	limits: MemcachedLimits,
+) -> ?struct(BinaryHeader, I64) ! smart_socket.SocketError {
+	match limits.Validate() {
+		.Ok(_) => {}
+		.Err(e) => return .Err(MapMemcachedErrorToSocket(e))
+	}
+	let rem = buf.ReadableLen()
+	if rem < BIN_HEADER_LEN {
+		return .Ok(.None)
+	}
+	let hdrSlice = buf.PeekSlice(0, BIN_HEADER_LEN)
+	let hdr = match DecodeBinaryHeader(hdrSlice, expectMagic) {
+		.Ok(opt) => match opt {
+			.Some(h) => h
+			.None => return .Ok(.None)
+		}
+		.Err(e) => return .Err(MapMemcachedErrorToSocket(e))
+	}
+	let extrasLen = hdr.extrasLen as I64
+	let keyLen = hdr.keyLen as I64
+	let bodyLen = hdr.bodyLen as I64
+	let valueLen = bodyLen - extrasLen - keyLen
+	let isErrorRes = expectMagic == BIN_MAGIC_RES && hdr.vbucketOrStatus != BIN_STATUS_OK
+	let maxAllowedVal = if isErrorRes && MAX_ERROR_BODY_BYTES > limits.maxValueBytes {
+		MAX_ERROR_BODY_BYTES
+	} else {
+		limits.maxValueBytes
+	}
+	if valueLen > maxAllowedVal {
+		return .Err(smart_socket.SocketError.New(.LimitExceeded, "declared binary value length exceeds maxValueBytes"))
+	}
+	if rem - BIN_HEADER_LEN < bodyLen {
+		return .Ok(.None)
+	}
+	.Ok(.Some(.(hdr, BIN_HEADER_LEN + bodyLen)))
+}
+
+fun DecodeBinaryFromReadBuffer(
+	var buf: smart_socket.ReadBuffer,
+	expectMagic: U8,
+	limits: MemcachedLimits,
+) -> ?BinaryFrame ! smart_socket.SocketError {
+	let probed = match try PeekBinaryHeaderLengthField(buf, expectMagic, limits) {
+		.Some(p) => p
+		.None => return .Ok(.None)
+	}
+	let hdr = probed.0
+	let totalLen = probed.1
+	let extrasLen = hdr.extrasLen as I64
+	let keyLen = hdr.keyLen as I64
+	let extrasStart = BIN_HEADER_LEN
+	let keyStart = extrasStart + extrasLen
+	let valStart = keyStart + keyLen
+	let valueLen = totalLen - valStart
+
+	let avail = buf.ReadableSlice()
+	let extras = List[U8].WithCapacity(extrasLen)
+	if extrasLen > 0 {
+		extras.AppendSlice(avail[extrasStart..keyStart])
+	}
+	let key = List[U8].WithCapacity(keyLen)
+	if keyLen > 0 {
+		key.AppendSlice(avail[keyStart..valStart])
+	}
+	let value = List[U8].WithCapacity(valueLen)
+	if valueLen > 0 {
+		value.AppendSlice(avail[valStart..totalLen])
+	}
+	buf.Consume(totalLen)
+	.Ok(.Some(BinaryFrame{
+		header: hdr
+		extras: extras
+		key: key
+		value: value
+		consumed: totalLen
+	}))
+}
+
+fun EncodeBinaryFrameToOut(frame: BinaryFrame, var out: List[U8]) -> Unit ! smart_socket.SocketError {
+	match EncodeBinaryFrameInto(
+		out,
+		frame.header.magic,
+		frame.header.opcode,
+		frame.header.vbucketOrStatus,
+		frame.extras.AsSlice(),
+		frame.key.AsSlice(),
+		frame.value.AsSlice(),
+		frame.header.opaque,
+		frame.header.cas,
+	) {
+		.Ok(_) => .Ok(.())
+		.Err(e) => .Err(MapMemcachedErrorToSocket(e))
+	}
+}
+
+/// Creates a `smart_socket.Protocol[BinaryFrame]` for Memcached's 24-byte binary protocol
+/// using zero-copy `PeekBinaryHeaderLengthField` on `ReadBuffer`.
+pub fun MemcachedBinaryProtocol(expectMagic: U8, limits: MemcachedLimits) -> smart_socket.Protocol[BinaryFrame] {
+	smart_socket.Protocol[BinaryFrame]{
+		decode: (var buf) => DecodeBinaryFromReadBuffer(var buf, expectMagic, limits)
+		encode: (frame, var out) => EncodeBinaryFrameToOut(frame, var out)
+	}
+}
+
+fun IsStoreCmdWord(word: Slice[U8]) -> Bool {
+	BytesEqual(word, b"set") || BytesEqual(word, b"add") || BytesEqual(word, b"replace")
+}
+
+fun DecodeTextFromReadBuffer(
+	var buf: smart_socket.ReadBuffer,
+	limits: MemcachedLimits,
+) -> ?MemcachedTextFrame ! smart_socket.SocketError {
+	match limits.Validate() {
+		.Ok(_) => {}
+		.Err(e) => return .Err(MapMemcachedErrorToSocket(e))
+	}
+	let avail = buf.ReadableSlice()
+	let first = match FindBoundedLine(avail, 0, MAX_TEXT_LINE_BYTES) {
+		.Ok(opt) => match opt {
+			.Some(lb) => lb
+			.None => return .Ok(.None)
+		}
+		.Err(e) => return .Err(MapMemcachedErrorToSocket(e))
+	}
+	let line = avail[0..first.contentEnd]
+	if let .Some(err) = CheckTextErrorLine(line) {
+		buf.Consume(first.nextPos)
+		return .Ok(.Some(.Error(err.message)))
+	}
+	if BytesEqual(line, b"END") {
+		buf.Consume(first.nextPos)
+		return .Ok(.Some(.End))
+	}
+
+	// Client-side VALUE frame: `VALUE <key> <flags> <bytes> [<cas>]\r\n<data>\r\n`
+	if StartsWithBytes(line, b"VALUE ") {
+		let sp = match SplitValueHeaderStrict(line) {
+			.Ok(v) => v
+			.Err(e) => return .Err(MapMemcachedErrorToSocket(e))
+		}
+		if sp.count != 4 && sp.count != 5 {
+			return .Err(smart_socket.SocketError.New(.Protocol, "malformed VALUE header line"))
+		}
+		let keySlice = line[sp.parts[1].start..sp.parts[1].end]
+		if !ValidateKeyBytes(keySlice) {
+			return .Err(smart_socket.SocketError.New(.Protocol, "invalid key in VALUE reply"))
+		}
+		let flagsU64 = match ParseU64AsciiStrict(line[sp.parts[2].start..sp.parts[2].end]) {
+			.Some(v) => v
+			.None => return .Err(smart_socket.SocketError.New(.Protocol, "invalid flags in VALUE reply"))
+		}
+		if flagsU64 > 4294967295u64 {
+			return .Err(smart_socket.SocketError.New(.Protocol, "flags overflow in VALUE reply"))
+		}
+		let valueLen = match ParseNonNegI64AsciiStrict(line[sp.parts[3].start..sp.parts[3].end]) {
+			.Some(v) => v
+			.None => return .Err(smart_socket.SocketError.New(.Protocol, "invalid byte length in VALUE reply"))
+		}
+		if valueLen > limits.maxValueBytes {
+			return .Err(smart_socket.SocketError.New(.LimitExceeded, "declared VALUE length exceeds maxValueBytes"))
+		}
+		var cas: U64 = 0u64
+		if sp.count == 5 {
+			cas = match ParseU64AsciiStrict(line[sp.parts[4].start..sp.parts[4].end]) {
+				.Some(v) => v
+				.None => return .Err(smart_socket.SocketError.New(.Protocol, "invalid CAS token in VALUE reply"))
+			}
+		}
+		let dataStart = first.nextPos
+		if avail.Len() - dataStart <= valueLen {
+			return .Ok(.None)
+		}
+		let dataEnd = dataStart + valueLen
+		var afterData = dataEnd
+		if avail[dataEnd] == b'\r' {
+			if avail.Len() <= dataEnd + 1 {
+				return .Ok(.None)
+			}
+			if avail[dataEnd + 1] != b'\n' {
+				return .Err(smart_socket.SocketError.New(.Protocol, "expected CRLF after VALUE payload"))
+			}
+			afterData = dataEnd + 2
+		} else if avail[dataEnd] == b'\n' {
+			afterData = dataEnd + 1
+		} else {
+			return .Err(smart_socket.SocketError.New(.Protocol, "expected newline after VALUE payload"))
+		}
+		let valBuf = List[U8].WithCapacity(valueLen)
+		if valueLen > 0 {
+			valBuf.AppendSlice(avail[dataStart..dataEnd])
+		}
+		let item = MemcachedItem{
+			key: String.FromBytes(keySlice)
+			value: valBuf
+			flags: flagsU64 as U32
+			cas: cas
+		}
+		buf.Consume(afterData)
+		return .Ok(.Some(.Value(item)))
+	}
+
+	// Server-side storage command: `set|add|replace <key> <flags> <exptime> <bytes>\r\n<data>\r\n`
+	if StartsWithBytes(line, b"set ") || StartsWithBytes(line, b"add ") || StartsWithBytes(line, b"replace ") {
+		let sp = match SplitValueHeaderStrict(line) {
+			.Ok(v) => v
+			.Err(e) => return .Err(MapMemcachedErrorToSocket(e))
+		}
+		if sp.count == 5 && IsStoreCmdWord(line[sp.parts[0].start..sp.parts[0].end]) {
+			let keySlice = line[sp.parts[1].start..sp.parts[1].end]
+			if !ValidateKeyBytes(keySlice) {
+				return .Err(smart_socket.SocketError.New(.InvalidInput, "invalid key in storage command"))
+			}
+			let flagsU64 = match ParseU64AsciiStrict(line[sp.parts[2].start..sp.parts[2].end]) {
+				.Some(v) => v
+				.None => return .Err(smart_socket.SocketError.New(.Protocol, "invalid flags in storage command"))
+			}
+			let ttlU64 = match ParseU64AsciiStrict(line[sp.parts[3].start..sp.parts[3].end]) {
+				.Some(v) => v
+				.None => return .Err(smart_socket.SocketError.New(.Protocol, "invalid ttl in storage command"))
+			}
+			let valueLen = match ParseNonNegI64AsciiStrict(line[sp.parts[4].start..sp.parts[4].end]) {
+				.Some(v) => v
+				.None => return .Err(smart_socket.SocketError.New(.Protocol, "invalid length in storage command"))
+			}
+			if valueLen > limits.maxValueBytes {
+				return .Err(smart_socket.SocketError.New(.LimitExceeded, "declared storage value length exceeds maxValueBytes"))
+			}
+			let dataStart = first.nextPos
+			if avail.Len() - dataStart <= valueLen {
+				return .Ok(.None)
+			}
+			let dataEnd = dataStart + valueLen
+			var afterData = dataEnd
+			if avail[dataEnd] == b'\r' {
+				if avail.Len() <= dataEnd + 1 {
+					return .Ok(.None)
+				}
+				if avail[dataEnd + 1] != b'\n' {
+					return .Err(smart_socket.SocketError.New(.Protocol, "expected CRLF after storage payload"))
+				}
+				afterData = dataEnd + 2
+			} else if avail[dataEnd] == b'\n' {
+				afterData = dataEnd + 1
+			} else {
+				return .Err(smart_socket.SocketError.New(.Protocol, "expected newline after storage payload"))
+			}
+			let valBuf = List[U8].WithCapacity(valueLen)
+			if valueLen > 0 {
+				valBuf.AppendSlice(avail[dataStart..dataEnd])
+			}
+			let cmdStr = String.FromBytes(line[sp.parts[0].start..sp.parts[0].end])
+			let keyStr = String.FromBytes(keySlice)
+			buf.Consume(afterData)
+			return .Ok(.Some(.StoreCmd{
+				cmd: cmdStr
+				key: keyStr
+				flags: flagsU64 as U32
+				ttlSec: ttlU64 as I64
+				value: valBuf
+			}))
+		}
+	}
+
+	let text = String.FromBytes(line)
+	buf.Consume(first.nextPos)
+	.Ok(.Some(.Line(text)))
+}
+
+fun EncodeTextFrameToOut(
+	frame: MemcachedTextFrame,
+	limits: MemcachedLimits,
+	var out: List[U8],
+) -> Unit ! smart_socket.SocketError {
+	match frame {
+		.Line(s) => {
+			out.AppendSlice(s.Bytes())
+			out.AppendSlice(b"\r\n")
+			.Ok(.())
+		}
+		.End => {
+			out.AppendSlice(b"END\r\n")
+			.Ok(.())
+		}
+		.Error(msg) => {
+			out.AppendSlice(msg.Bytes())
+			out.AppendSlice(b"\r\n")
+			.Ok(.())
+		}
+		.Value(item) => {
+			match ValidateKey(item.key) {
+				.Ok(_) => {}
+				.Err(e) => return .Err(MapMemcachedErrorToSocket(e))
+			}
+			match ValidateValueLen(item.value.Len(), limits) {
+				.Ok(_) => {}
+				.Err(e) => return .Err(MapMemcachedErrorToSocket(e))
+			}
+			out.AppendSlice(b"VALUE ")
+			out.AppendSlice(item.key.Bytes())
+			out.Push(b' ')
+			AppendU64Ascii(out, item.flags as U64)
+			out.Push(b' ')
+			AppendU64Ascii(out, item.value.Len() as U64)
+			if item.cas > 0u64 {
+				out.Push(b' ')
+				AppendU64Ascii(out, item.cas)
+			}
+			out.AppendSlice(b"\r\n")
+			if item.value.Len() > 0 {
+				out.AppendSlice(item.value.AsSlice())
+			}
+			out.AppendSlice(b"\r\n")
+			.Ok(.())
+		}
+		.StoreCmd{ cmd; key; flags; ttlSec; value: val } => {
+			match EncodeTextStoreInto(out, cmd.Bytes(), key, val.AsSlice(), flags, ttlSec, limits) {
+				.Ok(_) => .Ok(.())
+				.Err(e) => .Err(MapMemcachedErrorToSocket(e))
+			}
+		}
+	}
+}
+
+/// Creates a `smart_socket.Protocol[MemcachedTextFrame]` for Memcached's ASCII text protocol.
+pub fun MemcachedTextProtocol(limits: MemcachedLimits) -> smart_socket.Protocol[MemcachedTextFrame] {
+	smart_socket.Protocol[MemcachedTextFrame]{
+		decode: (var buf) => DecodeTextFromReadBuffer(var buf, limits)
+		encode: (frame, var out) => EncodeTextFrameToOut(frame, limits, var out)
+	}
+}
+
+/// Creates a unified `smart_socket.Protocol[MemcachedFrame]` supporting both Binary (24B header
+/// zero-copy `PeekBinaryHeaderLengthField`) and ASCII Text framing.
+pub fun MemcachedSocketProtocol(
+	mode: MemcachedProtocol,
+	expectBinaryMagic: U8,
+	limits: MemcachedLimits,
+) -> smart_socket.Protocol[MemcachedFrame] {
+	match mode {
+		.Binary => smart_socket.Protocol[MemcachedFrame]{
+			decode: (var buf) => match try DecodeBinaryFromReadBuffer(var buf, expectBinaryMagic, limits) {
+				.Some(bf) => .Ok(.Some(.Binary(bf)))
+				.None => .Ok(.None)
+			}
+			encode: (frame, var out) => match frame {
+				.Binary(bf) => EncodeBinaryFrameToOut(bf, var out)
+				.Text(_) => .Err(smart_socket.SocketError.New(.InvalidInput, "expected Binary frame in binary mode"))
+			}
+		}
+		.Text => smart_socket.Protocol[MemcachedFrame]{
+			decode: (var buf) => match try DecodeTextFromReadBuffer(var buf, limits) {
+				.Some(tf) => .Ok(.Some(.Text(tf)))
+				.None => .Ok(.None)
+			}
+			encode: (frame, var out) => match frame {
+				.Text(tf) => EncodeTextFrameToOut(tf, limits, var out)
+				.Binary(_) => .Err(smart_socket.SocketError.New(.InvalidInput, "expected Text frame in text mode"))
+			}
+		}
+	}
+}
+
+def MemcachedProtocol {
+	/// Builds a `smart_socket.Protocol[MemcachedFrame]` matching this protocol mode (`.Binary` or `.Text`).
+	pub fun SocketProtocol(
+		self,
+		expectBinaryMagic: U8,
+		limits: MemcachedLimits,
+	) -> smart_socket.Protocol[MemcachedFrame] {
+		MemcachedSocketProtocol(self, expectBinaryMagic, limits)
+	}
+}
+
+/// Encodes a pipelined binary `GETQ` + `NOOP` multi-get batch into an immutable `smart_socket.SharedBytes`.
+pub fun EncodeBinaryGetMultiShared(
+	keys: List[String],
+	baseOpaque: U32,
+	noopOpaque: U32,
+) -> smart_socket.SharedBytes ! MemcachedError {
+	var wire = try EncodeBinaryGetMulti(keys, baseOpaque, noopOpaque)
+	.Ok(smart_socket.SharedBytes.FromOwned(var wire))
+}
+
+/// Encodes an ASCII text multi-get (`get k1 k2 ...\r\n`) command into an immutable `smart_socket.SharedBytes`.
+pub fun EncodeTextGetMultiShared(keys: List[String]) -> smart_socket.SharedBytes ! MemcachedError {
+	var wire = try EncodeTextGetMulti(keys)
+	.Ok(smart_socket.SharedBytes.FromOwned(var wire))
+}
+
+/// Encodes a complete binary frame into an immutable `smart_socket.SharedBytes` payload.
+pub fun EncodeBinaryFrameShared(
+	magic: U8,
+	opcode: U8,
+	statusOrVbucket: U16,
+	extras: Slice[U8],
+	key: Slice[U8],
+	value: Slice[U8],
+	opaque: U32,
+	cas: U64,
+) -> smart_socket.SharedBytes ! MemcachedError {
+	var dst = List[U8].WithCapacity(BIN_HEADER_LEN + extras.Len() + key.Len() + value.Len())
+	try EncodeBinaryFrameInto(dst, magic, opcode, statusOrVbucket, extras, key, value, opaque, cas)
+	.Ok(smart_socket.SharedBytes.FromOwned(var dst))
+}
+
+/// Memcached server backed by `smart_socket.QuickServer[MemcachedFrame]` with optional `CustomTransport` hook.
+pub struct MemcachedSocketServer {
+	server: smart_socket.QuickServer[MemcachedFrame]
+	limits: MemcachedLimits
+}
+
+def MemcachedSocketServer {
+	/// Creates a new `MemcachedSocketServer` decoding inbound frames in `mode` (`.Binary` or `.Text`).
+	///
+	/// `handler` receives `(session, frame)` and writes replies directly via `session.WriteShared` or `session.Write`.
+	pub fun New(
+		mode: MemcachedProtocol,
+		limits: MemcachedLimits,
+		handler: (smart_socket.Session, MemcachedFrame) -> Unit,
+	) -> MemcachedSocketServer {
+		let proto = mode.SocketProtocol(BIN_MAGIC_REQ, limits)
+		let proc = smart_socket.MessageProcessor[MemcachedFrame].FromHandler(handler)
+		MemcachedSocketServer{
+			server: smart_socket.QuickServer[MemcachedFrame].New(proto, proc)
+			limits: limits
+		}
+	}
+
+	/// Installs a pluggable `CustomTransport` handshake adapter (e.g. TLS 1.3, mTLS, or custom tunnel).
+	pub fun WithTransportAdapter(
+		self,
+		handshake: (net.TcpStream) -> smart_socket.CustomTransport ! smart_socket.SocketError,
+	) -> MemcachedSocketServer {
+		MemcachedSocketServer{
+			server: self.server.WithTransportAdapter(handshake)
+			limits: self.limits
+		}
+	}
+
+	/// Binds and starts listening on `host:port` (pass `0u16` for an ephemeral port).
+	pub fun Start(var self, host: String, port: U16) -> U16 ! MemcachedError {
+		try self.limits.Validate()
+		match self.server.Listen(host, port) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(MapSocketErrorToMemcached(e))
+		}
+		match self.server.Start() {
+			.Ok(_) => .Ok(self.server.Port())
+			.Err(e) => .Err(MapSocketErrorToMemcached(e))
+		}
+	}
+
+	/// Returns the bound listening port (`0` before `Start`).
+	@NoGC
+	pub fun Port(self) -> U16 {
+		self.server.Port()
+	}
+
+	/// Shuts down the underlying `smart_socket.QuickServer`.
+	pub fun Shutdown(var self) {
+		self.server.Shutdown()
+	}
+}
+
+/// Memcached client backed by `smart-socket` supporting Binary & Text modes, `SharedBytes` multi-get
+/// batching, native `std.tls`, and pluggable `CustomTransport` hooks.
+pub struct MemcachedSocketClient {
+	proto: MemcachedProtocol
+	socketProto: smart_socket.Protocol[MemcachedFrame]
+	processor: smart_socket.MessageProcessor[MemcachedFrame]
+	opts: smart_socket.ServerOptions
+	client: smart_socket.QuickClient[MemcachedFrame]
+	customHandshake: ?((net.TcpStream) -> smart_socket.CustomTransport ! smart_socket.SocketError)
+	customWg: sync.WaitGroup
+	customNextId: atomic.I64
+	usingCustom: Bool
+	session: ?smart_socket.Session
+	rxCh: Channel[MemcachedFrame]
+	limits: MemcachedLimits
+	nextOpaque: U32
+	closed: Bool
+}
+
+def MemcachedSocketClient {
+	/// Creates a new unconnected `MemcachedSocketClient` in `proto` mode (`.Binary` or `.Text`).
+	pub fun New(proto: MemcachedProtocol, limits: MemcachedLimits) -> MemcachedSocketClient {
+		let rxCh = Channel[MemcachedFrame].New(256)
+		let socketProto = proto.SocketProtocol(BIN_MAGIC_RES, limits)
+		let proc = smart_socket.MessageProcessor[MemcachedFrame].FromHandler { _s, frame =>
+			_ = rxCh.TrySend(frame)
+		}
+		let maxRead = if limits.maxValueBytes > 1_048_576 {
+			limits.maxValueBytes + 65_536
+		} else {
+			2_097_152
+		}
+		let opts = smart_socket.ServerOptions{ readBufferBytes: 16_384; maxReadBufferBytes: maxRead }
+		MemcachedSocketClient{
+			proto: proto
+			socketProto: socketProto
+			processor: proc
+			opts: opts
+			client: smart_socket.QuickClient[MemcachedFrame].New(socketProto, proc).WithOptions(opts)
+			customHandshake: .None
+			customWg: sync.WaitGroup.New()
+			customNextId: atomic.I64.New(1)
+			usingCustom: false
+			session: .None
+			rxCh: rxCh
+			limits: limits
+			nextOpaque: 1u32
+			closed: false
+		}
+	}
+
+	/// Enables built-in TLS 1.3 (`std.tls`) on the underlying `smart_socket.QuickClient`.
+	pub fun WithTls(self, cfg: tls.Config) -> MemcachedSocketClient {
+		MemcachedSocketClient{
+			proto: self.proto
+			socketProto: self.socketProto
+			processor: self.processor
+			opts: self.opts
+			client: self.client.WithTls(cfg)
+			customHandshake: .None
+			customWg: self.customWg
+			customNextId: self.customNextId
+			usingCustom: false
+			session: self.session
+			rxCh: self.rxCh
+			limits: self.limits
+			nextOpaque: self.nextOpaque
+			closed: self.closed
+		}
+	}
+
+	/// Installs a pluggable `CustomTransport` handshake hook (e.g. external TLS, mTLS, or tunnel).
+	pub fun WithCustomTransport(
+		self,
+		handshake: (net.TcpStream) -> smart_socket.CustomTransport ! smart_socket.SocketError,
+	) -> MemcachedSocketClient {
+		MemcachedSocketClient{
+			proto: self.proto
+			socketProto: self.socketProto
+			processor: self.processor
+			opts: self.opts
+			client: self.client
+			customHandshake: .Some(handshake)
+			customWg: self.customWg
+			customNextId: self.customNextId
+			usingCustom: false
+			session: self.session
+			rxCh: self.rxCh
+			limits: self.limits
+			nextOpaque: self.nextOpaque
+			closed: self.closed
+		}
+	}
+
+	/// Connects to `addr` (`host:port` or `[::1]:port`) and starts the `smart-socket` session.
+	pub fun Connect(var self, addr: String) -> Unit ! MemcachedError {
+		try self.limits.Validate()
+		match self.customHandshake {
+			.Some(handshake) => {
+				let hp = try ParseHostPort(addr)
+				let addrs = match net.Resolve(hp.host) {
+					.Ok(list) => list
+					.Err(e) => return .Err(MapIoError("resolve failed", e))
+				}
+				if addrs.Len() == 0 {
+					return .Err(MemcachedError.Io("resolve returned no addresses"))
+				}
+				let timeoutMs = if self.limits.ioTimeoutMs > 0 {
+					self.limits.ioTimeoutMs
+				} else {
+					DEFAULT_IO_TIMEOUT_MS
+				}
+				let cfg = net.ConnectConfig{
+					timeout: time.Duration.FromMillis(timeoutMs)
+					noDelay: true
+					keepAlive: false
+				}
+				var tcpOpt: ?net.TcpStream = .None
+				var lastErr = MemcachedError.Io("connect failed")
+				for ip in addrs {
+					match net.TcpStream.ConnectWith(net.SocketAddr.New(ip, hp.port), cfg) {
+						.Ok(s) => {
+							tcpOpt = .Some(s)
+							break
+						}
+						.Err(e) => {
+							lastErr = MapIoError("connect failed", e)
+						}
+					}
+				}
+				var tcp = match tcpOpt {
+					.Some(s) => s
+					.None => return .Err(lastErr)
+				}
+				let custom = match handshake(tcp) {
+					.Ok(ct) => ct
+					.Err(e) => {
+						tcp.Close()
+						return .Err(MapSocketErrorToMemcached(e))
+					}
+				}
+				let sid = self.customNextId.FetchAdd(1)
+				let opts = self.opts
+				let sp = self.socketProto
+				let proc = self.processor
+				let plugins = List[smart_socket.Plugin[MemcachedFrame]].New()
+				let sess = smart_socket.Session.New(sid, addr, true, opts, .None, .None)
+				self.session = .Some(sess)
+				self.usingCustom = true
+				self.closed = false
+				let wg = self.customWg
+				wg.Add(1)
+				_ = spawn {
+					smart_socket.RunCustomSession(sess, custom, opts, sp, plugins, proc)
+					wg.Done()
+				}
+				.Ok(.())
+			}
+			.None => match self.client.Connect(addr) {
+				.Ok(s) => {
+					self.session = .Some(s)
+					self.usingCustom = false
+					self.closed = false
+					.Ok(.())
+				}
+				.Err(e) => .Err(MapSocketErrorToMemcached(e))
+			}
+		}
+	}
+
+	fun AllocOpaque(var self) -> U32 {
+		let op = self.nextOpaque
+		self.nextOpaque = op + 1u32
+		if self.nextOpaque == 0u32 {
+			self.nextOpaque = 1u32
+		}
+		op
+	}
+
+	fun WriteSharedBytes(self, shared: smart_socket.SharedBytes) -> Unit ! MemcachedError {
+		if self.closed {
+			return .Err(MemcachedError.Io("client is closed"))
+		}
+		let sess = match self.session {
+			.Some(s) => s
+			.None => return .Err(MemcachedError.Io("client is not connected"))
+		}
+		match sess.WriteShared(shared) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(MapSocketErrorToMemcached(e))
+		}
+	}
+
+	fun RecvFrame(self) -> MemcachedFrame ! MemcachedError {
+		let waitMs = if self.limits.ioTimeoutMs > 0 {
+			self.limits.ioTimeoutMs
+		} else {
+			DEFAULT_IO_TIMEOUT_MS
+		}
+		match self.rxCh.RecvTimeoutMs(waitMs) {
+			.Ok(f) => .Ok(f)
+			.Empty => .Err(MemcachedError.Timeout("timed out waiting for memcached reply"))
+			.Closed => .Err(MemcachedError.Io("memcached receive channel closed"))
+		}
+	}
+
+	fun StoreOp(
+		var self,
+		textCmd: Slice[U8],
+		binOp: U8,
+		key: String,
+		val: Slice[U8],
+		flags: U32,
+		ttlSec: I64,
+	) -> Unit ! MemcachedError {
+		match self.proto {
+			.Text => {
+				var buf = List[U8].WithCapacity(key.Len() + val.Len() + 48)
+				try EncodeTextStoreInto(buf, textCmd, key, val, flags, ttlSec, self.limits)
+				try self.WriteSharedBytes(smart_socket.SharedBytes.FromOwned(var buf))
+				match try self.RecvFrame() {
+					.Text(tf) => match tf {
+						.Line(s) => {
+							if s == "STORED" {
+								return .Ok(.())
+							}
+							if s == "NOT_STORED" {
+								return .Err(MemcachedError.NotStored("item was not stored"))
+							}
+							if s == "EXISTS" {
+								return .Err(MemcachedError.Exists("item already exists"))
+							}
+							if s == "NOT_FOUND" {
+								return .Err(MemcachedError.NotFound("item not found"))
+							}
+							.Err(MemcachedError.Protocol("unexpected storage reply: " + s))
+						}
+						.Error(msg) => .Err(MemcachedError.Protocol(msg))
+						_ => .Err(MemcachedError.Protocol("unexpected frame in text storage reply"))
+					}
+					.Binary(_) => .Err(MemcachedError.Protocol("unexpected binary frame in text mode"))
+				}
+			}
+			.Binary => {
+				let op = self.AllocOpaque()
+				var buf = List[U8].WithCapacity(BIN_HEADER_LEN + 8 + key.Len() + val.Len())
+				try EncodeBinaryStoreInto(buf, binOp, key, val, flags, ttlSec, op, 0u64, self.limits)
+				try self.WriteSharedBytes(smart_socket.SharedBytes.FromOwned(var buf))
+				match try self.RecvFrame() {
+					.Binary(bf) => {
+						if bf.header.opcode != binOp {
+							return .Err(MemcachedError.Protocol("unexpected binary opcode in response"))
+						}
+						if bf.header.opaque != op {
+							return .Err(MemcachedError.Protocol("mismatched binary opaque in response"))
+						}
+						if bf.header.vbucketOrStatus != BIN_STATUS_OK {
+							return .Err(BinaryStatusToError(bf.header.vbucketOrStatus, String.FromBytes(bf.value.AsSlice())))
+						}
+						.Ok(.())
+					}
+					.Text(_) => .Err(MemcachedError.Protocol("unexpected text frame in binary mode"))
+				}
+			}
+		}
+	}
+
+	/// Stores `val` under `key` unconditionally.
+	pub fun Set(var self, key: String, val: Slice[U8], flags: U32, ttlSec: I64) -> Unit ! MemcachedError {
+		self.StoreOp(b"set", BIN_OP_SET, key, val, flags, ttlSec)
+	}
+
+	/// Stores `val` only if `key` does not exist.
+	pub fun Add(var self, key: String, val: Slice[U8], flags: U32, ttlSec: I64) -> Unit ! MemcachedError {
+		self.StoreOp(b"add", BIN_OP_ADD, key, val, flags, ttlSec)
+	}
+
+	/// Stores `val` only if `key` already exists.
+	pub fun Replace(var self, key: String, val: Slice[U8], flags: U32, ttlSec: I64) -> Unit ! MemcachedError {
+		self.StoreOp(b"replace", BIN_OP_REPLACE, key, val, flags, ttlSec)
+	}
+
+	/// Retrieves a single item by `key`. Returns `.NotFound` when absent.
+	pub fun Get(var self, key: String) -> MemcachedItem ! MemcachedError {
+		match self.proto {
+			.Text => {
+				var req = try EncodeTextGet(key)
+				try self.WriteSharedBytes(smart_socket.SharedBytes.FromOwned(var req))
+				match try self.RecvFrame() {
+					.Text(tf) => match tf {
+						.End => .Err(MemcachedError.NotFound("key not found"))
+						.Value(item) => {
+							match try self.RecvFrame() {
+								.Text(tail) => match tail {
+									.End => .Ok(item)
+									.Error(msg) => .Err(MemcachedError.Protocol(msg))
+									_ => .Err(MemcachedError.Protocol("expected END after VALUE"))
+								}
+								.Binary(_) => .Err(MemcachedError.Protocol("unexpected binary frame in text mode"))
+							}
+						}
+						.Error(msg) => .Err(MemcachedError.Protocol(msg))
+						_ => .Err(MemcachedError.Protocol("unexpected frame in text GET reply"))
+					}
+					.Binary(_) => .Err(MemcachedError.Protocol("unexpected binary frame in text mode"))
+				}
+			}
+			.Binary => {
+				let op = self.AllocOpaque()
+				var req = try EncodeBinaryGet(key, op)
+				try self.WriteSharedBytes(smart_socket.SharedBytes.FromOwned(var req))
+				match try self.RecvFrame() {
+					.Binary(bf) => {
+						if bf.header.opcode != BIN_OP_GET {
+							return .Err(MemcachedError.Protocol("unexpected binary opcode in GET response"))
+						}
+						if bf.header.opaque != op {
+							return .Err(MemcachedError.Protocol("mismatched binary opaque in GET response"))
+						}
+						if bf.header.vbucketOrStatus != BIN_STATUS_OK {
+							return .Err(BinaryStatusToError(bf.header.vbucketOrStatus, String.FromBytes(bf.value.AsSlice())))
+						}
+						if bf.extras.Len() != 4 {
+							return .Err(MemcachedError.Protocol("binary GET response must carry 4-byte flags extra"))
+						}
+						let flags = ReadU32BE(bf.extras.AsSlice(), 0)
+						let keyStr = if bf.key.Len() > 0 {
+							String.FromBytes(bf.key.AsSlice())
+						} else {
+							key
+						}
+						.Ok(MemcachedItem{
+							key: keyStr
+							value: bf.value
+							flags: flags
+							cas: bf.header.cas
+						})
+					}
+					.Text(_) => .Err(MemcachedError.Protocol("unexpected text frame in binary mode"))
+				}
+			}
+		}
+	}
+
+	/// Retrieves multiple keys in a single `SharedBytes` batched write (`get k1 ...` or `GETQ`+`NOOP`).
+	pub fun GetMulti(var self, keys: List[String]) -> Map[String, MemcachedItem] ! MemcachedError {
+		let out: Map[String, MemcachedItem] = [:]
+		if keys.Len() == 0 {
+			return .Ok(out)
+		}
+		match self.proto {
+			.Text => {
+				let shared = try EncodeTextGetMultiShared(keys)
+				try self.WriteSharedBytes(shared)
+				for true {
+					match try self.RecvFrame() {
+						.Text(tf) => match tf {
+							.End => return .Ok(out)
+							.Value(item) => {
+								out.Set(item.key, item)
+							}
+							.Error(msg) => return .Err(MemcachedError.Protocol(msg))
+							_ => return .Err(MemcachedError.Protocol("unexpected frame in text multi-get reply"))
+						}
+						.Binary(_) => return .Err(MemcachedError.Protocol("unexpected binary frame in text mode"))
+					}
+				}
+				.Ok(out)
+			}
+			.Binary => {
+				let baseOp = self.AllocOpaque()
+				let noopOp = baseOp + keys.Len() as U32 + 1u32
+				self.nextOpaque = noopOp + 1u32
+				if self.nextOpaque == 0u32 {
+					self.nextOpaque = 1u32
+				}
+				let shared = try EncodeBinaryGetMultiShared(keys, baseOp, noopOp)
+				try self.WriteSharedBytes(shared)
+				for true {
+					match try self.RecvFrame() {
+						.Binary(bf) => {
+							if bf.header.opcode == BIN_OP_NOOP {
+								if bf.header.opaque != noopOp {
+									return .Err(MemcachedError.Protocol("mismatched opaque in multi-get NOOP"))
+								}
+								if bf.header.vbucketOrStatus != BIN_STATUS_OK {
+									return .Err(BinaryStatusToError(bf.header.vbucketOrStatus, "NOOP failed"))
+								}
+								return .Ok(out)
+							}
+							if bf.header.opcode != BIN_OP_GETQ && bf.header.opcode != BIN_OP_GET {
+								return .Err(MemcachedError.Protocol("unexpected opcode in binary multi-get"))
+							}
+							if bf.header.vbucketOrStatus == BIN_STATUS_KEY_NOT_FOUND {
+								continue
+							}
+							if bf.header.vbucketOrStatus != BIN_STATUS_OK {
+								return .Err(BinaryStatusToError(bf.header.vbucketOrStatus, String.FromBytes(bf.value.AsSlice())))
+							}
+							if bf.extras.Len() != 4 {
+								return .Err(MemcachedError.Protocol("binary multi-get response missing 4-byte flags"))
+							}
+							let flags = ReadU32BE(bf.extras.AsSlice(), 0)
+							let keyStr = if bf.key.Len() > 0 {
+								String.FromBytes(bf.key.AsSlice())
+							} else {
+								let idx = (bf.header.opaque - baseOp) as I64
+								if idx >= 0 && idx < keys.Len() {
+									keys[idx]
+								} else {
+									return .Err(MemcachedError.Protocol("binary multi-get opaque out of range"))
+								}
+							}
+							out.Set(keyStr, MemcachedItem{
+								key: keyStr
+								value: bf.value
+								flags: flags
+								cas: bf.header.cas
+							})
+						}
+						.Text(_) => return .Err(MemcachedError.Protocol("unexpected text frame in binary mode"))
+					}
+				}
+				.Ok(out)
+			}
+		}
+	}
+
+	/// Deletes `key`. Returns `.NotFound` if absent.
+	pub fun Delete(var self, key: String) -> Unit ! MemcachedError {
+		match self.proto {
+			.Text => {
+				var req = try EncodeTextDelete(key)
+				try self.WriteSharedBytes(smart_socket.SharedBytes.FromOwned(var req))
+				match try self.RecvFrame() {
+					.Text(tf) => match tf {
+						.Line(s) => {
+							if s == "DELETED" {
+								return .Ok(.())
+							}
+							if s == "NOT_FOUND" {
+								return .Err(MemcachedError.NotFound("key not found"))
+							}
+							.Err(MemcachedError.Protocol("unexpected delete reply: " + s))
+						}
+						.Error(msg) => .Err(MemcachedError.Protocol(msg))
+						_ => .Err(MemcachedError.Protocol("unexpected frame in text delete reply"))
+					}
+					.Binary(_) => .Err(MemcachedError.Protocol("unexpected binary frame in text mode"))
+				}
+			}
+			.Binary => {
+				let op = self.AllocOpaque()
+				var req = try EncodeBinaryDelete(key, op)
+				try self.WriteSharedBytes(smart_socket.SharedBytes.FromOwned(var req))
+				match try self.RecvFrame() {
+					.Binary(bf) => {
+						if bf.header.opcode != BIN_OP_DELETE {
+							return .Err(MemcachedError.Protocol("unexpected binary opcode in DELETE response"))
+						}
+						if bf.header.opaque != op {
+							return .Err(MemcachedError.Protocol("mismatched binary opaque in DELETE response"))
+						}
+						if bf.header.vbucketOrStatus != BIN_STATUS_OK {
+							return .Err(BinaryStatusToError(bf.header.vbucketOrStatus, String.FromBytes(bf.value.AsSlice())))
+						}
+						.Ok(.())
+					}
+					.Text(_) => .Err(MemcachedError.Protocol("unexpected text frame in binary mode"))
+				}
+			}
+		}
+	}
+
+	fun CounterOp(var self, isIncr: Bool, key: String, delta: U64) -> U64 ! MemcachedError {
+		match self.proto {
+			.Text => {
+				var req = if isIncr {
+					try EncodeTextIncr(key, delta)
+				} else {
+					try EncodeTextDecr(key, delta)
+				}
+				try self.WriteSharedBytes(smart_socket.SharedBytes.FromOwned(var req))
+				match try self.RecvFrame() {
+					.Text(tf) => match tf {
+						.Line(s) => {
+							if s == "NOT_FOUND" {
+								return .Err(MemcachedError.NotFound("key not found"))
+							}
+							match ParseU64AsciiStrict(s.Bytes()) {
+								.Some(v) => .Ok(v)
+								.None => .Err(MemcachedError.Protocol("malformed counter reply: " + s))
+							}
+						}
+						.Error(msg) => .Err(MemcachedError.Protocol(msg))
+						_ => .Err(MemcachedError.Protocol("unexpected frame in text counter reply"))
+					}
+					.Binary(_) => .Err(MemcachedError.Protocol("unexpected binary frame in text mode"))
+				}
+			}
+			.Binary => {
+				let op = self.AllocOpaque()
+				let opcode = if isIncr {
+					BIN_OP_INCREMENT
+				} else {
+					BIN_OP_DECREMENT
+				}
+				var req = try EncodeBinaryCounter(opcode, key, delta, 0u64, BIN_EXP_NO_CREATE, op)
+				try self.WriteSharedBytes(smart_socket.SharedBytes.FromOwned(var req))
+				match try self.RecvFrame() {
+					.Binary(bf) => {
+						if bf.header.opcode != opcode {
+							return .Err(MemcachedError.Protocol("unexpected binary opcode in counter response"))
+						}
+						if bf.header.opaque != op {
+							return .Err(MemcachedError.Protocol("mismatched binary opaque in counter response"))
+						}
+						if bf.header.vbucketOrStatus != BIN_STATUS_OK {
+							return .Err(BinaryStatusToError(bf.header.vbucketOrStatus, String.FromBytes(bf.value.AsSlice())))
+						}
+						if bf.value.Len() != 8 {
+							return .Err(MemcachedError.Protocol("binary counter response must carry 8-byte value"))
+						}
+						.Ok(ReadU64BE(bf.value.AsSlice(), 0))
+					}
+					.Text(_) => .Err(MemcachedError.Protocol("unexpected text frame in binary mode"))
+				}
+			}
+		}
+	}
+
+	/// Atomically increments a numeric key by `delta`.
+	pub fun Incr(var self, key: String, delta: U64) -> U64 ! MemcachedError {
+		self.CounterOp(true, key, delta)
+	}
+
+	/// Atomically decrements a numeric key by `delta`.
+	pub fun Decr(var self, key: String, delta: U64) -> U64 ! MemcachedError {
+		self.CounterOp(false, key, delta)
+	}
+
+	/// Invalidates all existing items on the server.
+	pub fun FlushAll(var self) -> Unit ! MemcachedError {
+		match self.proto {
+			.Text => {
+				var req = EncodeTextFlushAll()
+				try self.WriteSharedBytes(smart_socket.SharedBytes.FromOwned(var req))
+				match try self.RecvFrame() {
+					.Text(tf) => match tf {
+						.Line(s) => if s == "OK" {
+							.Ok(.())
+						} else {
+							.Err(MemcachedError.Protocol("unexpected flush_all reply: " + s))
+						}
+						.Error(msg) => .Err(MemcachedError.Protocol(msg))
+						_ => .Err(MemcachedError.Protocol("unexpected frame in flush_all reply"))
+					}
+					.Binary(_) => .Err(MemcachedError.Protocol("unexpected binary frame in text mode"))
+				}
+			}
+			.Binary => {
+				let op = self.AllocOpaque()
+				var req = EncodeBinaryFlushAll(0u32, op)
+				try self.WriteSharedBytes(smart_socket.SharedBytes.FromOwned(var req))
+				match try self.RecvFrame() {
+					.Binary(bf) => {
+						if bf.header.opcode != BIN_OP_FLUSH {
+							return .Err(MemcachedError.Protocol("unexpected opcode in FLUSH response"))
+						}
+						if bf.header.opaque != op {
+							return .Err(MemcachedError.Protocol("mismatched opaque in FLUSH response"))
+						}
+						if bf.header.vbucketOrStatus != BIN_STATUS_OK {
+							return .Err(BinaryStatusToError(bf.header.vbucketOrStatus, String.FromBytes(bf.value.AsSlice())))
+						}
+						.Ok(.())
+					}
+					.Text(_) => .Err(MemcachedError.Protocol("unexpected text frame in binary mode"))
+				}
+			}
+		}
+	}
+
+	/// Closes the underlying `smart-socket` session cleanly (idempotent).
+	pub fun Close(var self) {
+		if self.closed {
+			return
+		}
+		self.closed = true
+		if self.usingCustom {
+			match self.session {
+				.Some(s) => s.Close(true)
+				.None => {}
+			}
+			self.customWg.Wait()
+		} else {
+			self.client.Close()
+		}
+		self.session = .None
+	}
+}

@@ -1,0 +1,708 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
+
+import smart_socket
+import std.net
+import std.testing
+import std.time
+
+struct MockMcStore {
+	items: Map[String, MemcachedItem]
+	nextCas: U64
+}
+
+fun NewMockMcStore() -> Mutex[MockMcStore] {
+	Mutex[MockMcStore].New(MockMcStore{ items: [:]; nextCas: 100u64 })
+}
+
+fun HandleMockBinaryFrame(storeMu: Mutex[MockMcStore], sess: smart_socket.Session, frame: MemcachedFrame) {
+	let bf = match frame {
+		.Binary(f) => f
+		.Text(_) => return
+	}
+	let op = bf.header.opcode
+	let opaque = bf.header.opaque
+	let keyStr = String.FromBytes(bf.key.AsSlice())
+
+	if op == BIN_OP_NOOP {
+		if let .Ok(sh) = EncodeBinaryFrameShared(BIN_MAGIC_RES, BIN_OP_NOOP, BIN_STATUS_OK, b"", b"", b"", opaque, 0u64) {
+			_ = sess.WriteShared(sh)
+		}
+		return
+	}
+
+	if op == BIN_OP_SET || op == BIN_OP_ADD || op == BIN_OP_REPLACE {
+		let flags = if bf.extras.Len() >= 4 {
+			ReadU32BE(bf.extras.AsSlice(), 0)
+		} else {
+			0u32
+		}
+		let .(status, cas) = storeMu.With { st =>
+			let exists = (*st).items.Get(keyStr).IsSome()
+			if op == BIN_OP_ADD && exists {
+				return .(BIN_STATUS_KEY_EXISTS, 0u64)
+			}
+			if op == BIN_OP_REPLACE && !exists {
+				return .(BIN_STATUS_KEY_NOT_FOUND, 0u64)
+			}
+			(*st).nextCas = (*st).nextCas + 1u64
+			let c = (*st).nextCas
+			(*st).items.Set(keyStr, MemcachedItem{
+				key: keyStr
+				value: bf.value
+				flags: flags
+				cas: c
+			})
+			.(BIN_STATUS_OK, c)
+		}
+		if let .Ok(sh) = EncodeBinaryFrameShared(BIN_MAGIC_RES, op, status, b"", b"", b"", opaque, cas) {
+			_ = sess.WriteShared(sh)
+		}
+		return
+	}
+
+	if op == BIN_OP_GET || op == BIN_OP_GETQ {
+		let found = storeMu.With(st => (*st).items.Get(keyStr))
+		match found {
+			.Some(item) => {
+				let extras = List[U8].WithCapacity(4)
+				AppendU32BE(extras, item.flags)
+				if let .Ok(sh) = EncodeBinaryFrameShared(
+					BIN_MAGIC_RES,
+					op,
+					BIN_STATUS_OK,
+					extras.AsSlice(),
+					b"",
+					item.value.AsSlice(),
+					opaque,
+					item.cas,
+				) {
+					_ = sess.WriteShared(sh)
+				}
+			}
+			.None => {
+				if op == BIN_OP_GET {
+					if let .Ok(sh) = EncodeBinaryFrameShared(
+						BIN_MAGIC_RES,
+						op,
+						BIN_STATUS_KEY_NOT_FOUND,
+						b"",
+						b"",
+						b"Not found",
+						opaque,
+						0u64,
+					) {
+						_ = sess.WriteShared(sh)
+					}
+				}
+			}
+		}
+		return
+	}
+
+	if op == BIN_OP_DELETE {
+		let deleted = storeMu.With(st => (*st).items.Delete(keyStr))
+		let status = if deleted {
+			BIN_STATUS_OK
+		} else {
+			BIN_STATUS_KEY_NOT_FOUND
+		}
+		if let .Ok(sh) = EncodeBinaryFrameShared(BIN_MAGIC_RES, op, status, b"", b"", b"", opaque, 0u64) {
+			_ = sess.WriteShared(sh)
+		}
+		return
+	}
+
+	if op == BIN_OP_INCREMENT || op == BIN_OP_DECREMENT {
+		let delta = if bf.extras.Len() >= 8 {
+			ReadU64BE(bf.extras.AsSlice(), 0)
+		} else {
+			0u64
+		}
+		let .(ok, nextVal, cas) = storeMu.With { st =>
+			match (*st).items.Get(keyStr) {
+				.Some(it) => match ParseU64AsciiStrict(it.value.AsSlice()) {
+					.Some(cur) => {
+						let nv = if op == BIN_OP_INCREMENT {
+							cur + delta
+						} else if cur > delta {
+							cur - delta
+						} else {
+							0u64
+						}
+						let buf = List[U8].WithCapacity(20)
+						AppendU64Ascii(buf, nv)
+						(*st).nextCas = (*st).nextCas + 1u64
+						let c = (*st).nextCas
+						(*st).items.Set(keyStr, MemcachedItem{
+							key: keyStr
+							value: buf
+							flags: it.flags
+							cas: c
+						})
+						.(true, nv, c)
+					}
+					.None => .(false, 0u64, 0u64)
+				}
+				.None => .(false, 0u64, 0u64)
+			}
+		}
+		if ok {
+			let valBytes = List[U8].WithCapacity(8)
+			AppendU64BE(valBytes, nextVal)
+			if let .Ok(sh) = EncodeBinaryFrameShared(BIN_MAGIC_RES, op, BIN_STATUS_OK, b"", b"", valBytes.AsSlice(), opaque, cas) {
+				_ = sess.WriteShared(sh)
+			}
+		} else {
+			if let .Ok(sh) = EncodeBinaryFrameShared(BIN_MAGIC_RES, op, BIN_STATUS_KEY_NOT_FOUND, b"", b"", b"Not found", opaque, 0u64) {
+				_ = sess.WriteShared(sh)
+			}
+		}
+		return
+	}
+
+	if op == BIN_OP_FLUSH {
+		storeMu.With { st =>
+			(*st).items = [:]
+		}
+		if let .Ok(sh) = EncodeBinaryFrameShared(BIN_MAGIC_RES, op, BIN_STATUS_OK, b"", b"", b"", opaque, 0u64) {
+			_ = sess.WriteShared(sh)
+		}
+	}
+}
+
+fun SplitSpaceTokens(line: String) -> List[String] {
+	let b = line.Bytes()
+	let out: List[String] = []
+	var i: I64 = 0
+	for i < b.Len() {
+		for i < b.Len() && b[i] == b' ' {
+			i += 1
+		}
+		let start = i
+		for i < b.Len() && b[i] != b' ' {
+			i += 1
+		}
+		if i > start {
+			out.Push(String.FromBytes(b[start..i]))
+		}
+	}
+	out
+}
+
+fun HandleMockTextFrame(storeMu: Mutex[MockMcStore], sess: smart_socket.Session, frame: MemcachedFrame) {
+	let tf = match frame {
+		.Text(f) => f
+		.Binary(_) => return
+	}
+	match tf {
+		.StoreCmd{ cmd; key; flags; ttlSec: _; value: val } => {
+			let reply = storeMu.With { st =>
+				let exists = (*st).items.Get(key).IsSome()
+				if cmd == "add" && exists {
+					return "NOT_STORED\r\n"
+				}
+				if cmd == "replace" && !exists {
+					return "NOT_STORED\r\n"
+				}
+				(*st).nextCas = (*st).nextCas + 1u64
+				(*st).items.Set(key, MemcachedItem{
+					key: key
+					value: val
+					flags: flags
+					cas: (*st).nextCas
+				})
+				"STORED\r\n"
+			}
+			_ = sess.WriteShared(smart_socket.SharedBytes.FromString(reply))
+		}
+		.Line(line) => {
+			let toks = SplitSpaceTokens(line)
+			if toks.Len() == 0 {
+				return
+			}
+			let cmd = toks[0]
+			if cmd == "get" || cmd == "gets" {
+				var out = List[U8].WithCapacity(128)
+				var i: I64 = 1
+				for i < toks.Len() {
+					let k = toks[i]
+					let found = storeMu.With(st => (*st).items.Get(k))
+					if let .Some(item) = found {
+						out.AppendSlice(b"VALUE ")
+						out.AppendSlice(item.key.Bytes())
+						out.Push(b' ')
+						AppendU64Ascii(out, item.flags as U64)
+						out.Push(b' ')
+						AppendU64Ascii(out, item.value.Len() as U64)
+						out.AppendSlice(b"\r\n")
+						out.AppendSlice(item.value.AsSlice())
+						out.AppendSlice(b"\r\n")
+					}
+					i += 1
+				}
+				out.AppendSlice(b"END\r\n")
+				_ = sess.WriteShared(smart_socket.SharedBytes.FromOwned(var out))
+			} else if cmd == "delete" && toks.Len() >= 2 {
+				let deleted = storeMu.With(st => (*st).items.Delete(toks[1]))
+				let rep = if deleted {
+					"DELETED\r\n"
+				} else {
+					"NOT_FOUND\r\n"
+				}
+				_ = sess.WriteShared(smart_socket.SharedBytes.FromString(rep))
+			} else if (cmd == "incr" || cmd == "decr") && toks.Len() >= 3 {
+				let key = toks[1]
+				let delta = match ParseU64AsciiStrict(toks[2].Bytes()) {
+					.Some(v) => v
+					.None => 0u64
+				}
+				let rep = storeMu.With { st =>
+					match (*st).items.Get(key) {
+						.Some(it) => match ParseU64AsciiStrict(it.value.AsSlice()) {
+							.Some(cur) => {
+								let nv = if cmd == "incr" {
+									cur + delta
+								} else if cur > delta {
+									cur - delta
+								} else {
+									0u64
+								}
+								let buf = List[U8].WithCapacity(20)
+								AppendU64Ascii(buf, nv)
+								(*st).items.Set(key, MemcachedItem{
+									key: key
+									value: buf
+									flags: it.flags
+									cas: it.cas
+								})
+								String.FromBytes(buf.AsSlice()) + "\r\n"
+							}
+							.None => "CLIENT_ERROR cannot increment or decrement non-numeric value\r\n"
+						}
+						.None => "NOT_FOUND\r\n"
+					}
+				}
+				_ = sess.WriteShared(smart_socket.SharedBytes.FromString(rep))
+			} else if cmd == "flush_all" {
+				storeMu.With { st =>
+					(*st).items = [:]
+				}
+				_ = sess.WriteShared(smart_socket.SharedBytes.FromString("OK\r\n"))
+			}
+		}
+		_ => {}
+	}
+}
+
+fun WrapTcpAsCustomTransport(tcp: net.TcpStream) -> smart_socket.CustomTransport ! smart_socket.SocketError {
+	let streamBox = box tcp
+	.Ok(smart_socket.CustomTransport{
+		readInto: (buf, maxChunk) => match (*streamBox).Read(buf, maxChunk) {
+			.Ok(n) => .Ok(n)
+			.Err(e) => if e.kind == .TimedOut || e.kind == .WouldBlock {
+				.Err(smart_socket.SocketError.New(.Timeout, e.message))
+			} else {
+				.Err(smart_socket.SocketError.New(.Io, e.message))
+			}
+		}
+		writeAll: (data) => {
+			var off: I64 = 0
+			for off < data.Len() {
+				match (*streamBox).Write(data[off..data.Len()]) {
+					.Ok(n) => {
+						if n <= 0 {
+							return .Err(smart_socket.SocketError.New(.Io, "custom write zero"))
+						}
+						off += n
+					}
+					.Err(e) => return .Err(smart_socket.SocketError.New(.Io, e.message))
+				}
+			}
+			.Ok(.())
+		}
+		setReadTimeoutMs: (ms) => { (*streamBox).SetReadTimeout(time.Duration.FromMillis(ms)) }
+		close: () => { (*streamBox).Close() }
+	})
+}
+
+@Test
+fun TestMemcachedSmartSocketProtocolFraming(t: ^testing.Test) {
+	let limits = MemcachedLimits{ maxValueBytes: 32; ioTimeoutMs: 2000 }
+	let binProto = MemcachedBinaryProtocol(BIN_MAGIC_RES, limits)
+	let binDec = binProto.decode
+
+	let extras = List[U8].WithCapacity(4)
+	AppendU32BE(extras, 7u32)
+	let sh1 = match EncodeBinaryFrameShared(BIN_MAGIC_RES, BIN_OP_GET, BIN_STATUS_OK, extras.AsSlice(), b"k1", b"val1", 11u32, 99u64) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("encode sh1 failed: " + e.ToString())
+			return
+		}
+	}
+	let sh2 = match EncodeBinaryFrameShared(BIN_MAGIC_RES, BIN_OP_NOOP, BIN_STATUS_OK, b"", b"", b"", 12u32, 0u64) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("encode sh2 failed: " + e.ToString())
+			return
+		}
+	}
+
+	var rb = smart_socket.ReadBuffer.New(64, 4096)
+	// Half header (10B < 24B)
+	_ = rb.Append(sh1.AsSlice()[0..10])
+	match PeekBinaryHeaderLengthField(rb, BIN_MAGIC_RES, limits) {
+		.Ok(opt) => t.Assert(opt.IsNone(), "10B partial header yields None")
+		.Err(e) => t.Fail("unexpected peek err: " + e.ToString())
+	}
+	// Full 24B header + partial body
+	_ = rb.Append(sh1.AsSlice()[10..26])
+	match binDec(var rb) {
+		.Ok(opt) => t.Assert(opt.IsNone(), "partial body yields None")
+		.Err(e) => t.Fail("unexpected decode err: " + e.ToString())
+	}
+	t.Equal(rb.ReadableLen(), 26, "cursor untouched on partial body")
+
+	// Remaining bytes of frame 1 + sticky frame 2
+	_ = rb.Append(sh1.AsSlice()[26..sh1.Len()])
+	_ = rb.Append(sh2.AsSlice())
+	match binDec(var rb) {
+		.Ok(opt) => match opt {
+			.Some(f1) => {
+				t.Equal(f1.header.opaque, 11u32, "f1 opaque")
+				t.Equal(String.FromBytes(f1.value.AsSlice()), "val1", "f1 value")
+			}
+			.None => t.Fail("expected binary frame 1")
+		}
+		.Err(e) => t.Fail("decode f1 failed: " + e.ToString())
+	}
+	match binDec(var rb) {
+		.Ok(opt) => match opt {
+			.Some(f2) => {
+				t.Equal(f2.header.opcode, BIN_OP_NOOP, "f2 opcode")
+				t.Equal(f2.header.opaque, 12u32, "f2 opaque")
+			}
+			.None => t.Fail("expected sticky binary frame 2")
+		}
+		.Err(e) => t.Fail("decode f2 failed: " + e.ToString())
+	}
+	t.Equal(rb.ReadableLen(), 0, "binary ReadBuffer drained")
+
+	// Oversized declared value in 24B header rejected BEFORE waiting for body
+	let bigHdr = List[U8].WithCapacity(24)
+	EncodeBinaryHeaderInto(bigHdr, BinaryHeader{
+		magic: BIN_MAGIC_RES
+		opcode: BIN_OP_GET
+		keyLen: 0u16
+		extrasLen: 4u8
+		dataType: 0u8
+		vbucketOrStatus: BIN_STATUS_OK
+		bodyLen: 68u32
+		opaque: 1u32
+		cas: 0u64
+	})
+	var bigRb = smart_socket.ReadBuffer.New(32, 4096)
+	_ = bigRb.Append(bigHdr.AsSlice())
+	match binDec(var bigRb) {
+		.Ok(_) => t.Fail("expected LimitExceeded for oversized binary value")
+		.Err(e) => t.Equal(e.kind, .LimitExceeded, "binary oversize -> LimitExceeded")
+	}
+
+	// Text protocol half-packet + sticky VALUE/END + oversize rejection
+	let textProto = MemcachedProtocol.Text.SocketProtocol(BIN_MAGIC_RES, limits)
+	let textDec = textProto.decode
+	var trb = smart_socket.ReadBuffer.New(64, 4096)
+	_ = trb.Append(b"VALUE alpha 9 5\r\nhe")
+	match textDec(var trb) {
+		.Ok(opt) => t.Assert(opt.IsNone(), "partial text VALUE yields None")
+		.Err(e) => t.Fail("unexpected text err: " + e.ToString())
+	}
+	_ = trb.Append(b"llo\r\nEND\r\n")
+	match textDec(var trb) {
+		.Ok(opt) => match opt {
+			.Some(mf) => match mf {
+				.Text(tf) => match tf {
+					.Value(it) => {
+						t.Equal(it.key, "alpha", "text key")
+						t.Equal(it.flags, 9u32, "text flags")
+						t.Equal(String.FromBytes(it.value.AsSlice()), "hello", "text val")
+					}
+					_ => t.Fail("expected .Value")
+				}
+				.Binary(_) => t.Fail("unexpected binary")
+			}
+			.None => t.Fail("expected text VALUE frame")
+		}
+		.Err(e) => t.Fail("decode text VALUE failed: " + e.ToString())
+	}
+	match textDec(var trb) {
+		.Ok(opt) => match opt {
+			.Some(mf) => match mf {
+				.Text(tf) => match tf {
+					.End => {}
+					_ => t.Fail("expected .End")
+				}
+				.Binary(_) => t.Fail("unexpected binary")
+			}
+			.None => t.Fail("expected text END frame")
+		}
+		.Err(e) => t.Fail("decode text END failed: " + e.ToString())
+	}
+	var overText = smart_socket.ReadBuffer.New(64, 4096)
+	_ = overText.Append(b"VALUE huge 0 128\r\n")
+	match textDec(var overText) {
+		.Ok(_) => t.Fail("expected LimitExceeded on declared text VALUE length")
+		.Err(e) => t.Equal(e.kind, .LimitExceeded, "text oversize -> LimitExceeded")
+	}
+}
+
+@Test
+fun TestMemcachedSmartSocketBinaryLoopbackE2E(t: ^testing.Test) {
+	let limits = MemcachedLimits.Default()
+	let storeMu = NewMockMcStore()
+	var server = MemcachedSocketServer.New(.Binary, limits) { sess, frame => HandleMockBinaryFrame(storeMu, sess, frame) }
+	let port = match server.Start("127.0.0.1", 0u16) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("start binary mock server failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		server.Shutdown()
+	}
+
+	var client = MemcachedSocketClient.New(.Binary, limits)
+	match client.Connect("127.0.0.1:" + (port as I64).ToString()) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("binary connect failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		client.Close()
+	}
+
+	match client.Set("k1", b"hello-bin", 7u32, 60) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("binary Set k1 failed: " + e.ToString())
+	}
+	match client.Set("k2", b"world-bin", 8u32, 60) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("binary Set k2 failed: " + e.ToString())
+	}
+	match client.Add("k1", b"dup", 0u32, 60) {
+		.Ok(_) => t.Fail("binary Add existing key should fail")
+		.Err(e) => t.Equal(e.kind.ToString(), "exists", "binary Add -> Exists")
+	}
+	match client.Replace("k2", b"updated-bin", 9u32, 60) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("binary Replace failed: " + e.ToString())
+	}
+	match client.Get("k1") {
+		.Ok(it) => {
+			t.Equal(String.FromBytes(it.value.AsSlice()), "hello-bin", "binary Get k1")
+			t.Equal(it.flags, 7u32, "binary Get k1 flags")
+		}
+		.Err(e) => t.Fail("binary Get k1 failed: " + e.ToString())
+	}
+
+	// SharedBytes pipelined GETQ + NOOP multi-get (2 hits + 1 miss)
+	match client.GetMulti(["k1", "missing", "k2"]) {
+		.Ok(m) => {
+			t.Equal(m.Len(), 2, "binary GetMulti hit count")
+			match m.Get("k1") {
+				.Some(it) => t.Equal(String.FromBytes(it.value.AsSlice()), "hello-bin", "multi k1")
+				.None => t.Fail("multi missing k1")
+			}
+			match m.Get("k2") {
+				.Some(it) => t.Equal(String.FromBytes(it.value.AsSlice()), "updated-bin", "multi k2")
+				.None => t.Fail("multi missing k2")
+			}
+			t.Assert(m.Get("missing").IsNone(), "multi miss absent")
+		}
+		.Err(e) => t.Fail("binary GetMulti failed: " + e.ToString())
+	}
+
+	match client.Set("cnt", b"10", 0u32, 60) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("set cnt failed: " + e.ToString())
+	}
+	match client.Incr("cnt", 5u64) {
+		.Ok(v) => t.Equal(v, 15u64, "binary Incr")
+		.Err(e) => t.Fail("binary Incr failed: " + e.ToString())
+	}
+	match client.Decr("cnt", 3u64) {
+		.Ok(v) => t.Equal(v, 12u64, "binary Decr")
+		.Err(e) => t.Fail("binary Decr failed: " + e.ToString())
+	}
+	match client.Delete("k1") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("binary Delete failed: " + e.ToString())
+	}
+	match client.FlushAll() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("binary FlushAll failed: " + e.ToString())
+	}
+	match client.Get("k2") {
+		.Ok(_) => t.Fail("expected NotFound after FlushAll")
+		.Err(e) => t.Equal(e.kind.ToString(), "not found", "binary Get after FlushAll")
+	}
+}
+
+@Test
+fun TestMemcachedSmartSocketTextLoopbackE2E(t: ^testing.Test) {
+	let limits = MemcachedLimits.Default()
+	let storeMu = NewMockMcStore()
+	var server = MemcachedSocketServer.New(.Text, limits) { sess, frame => HandleMockTextFrame(storeMu, sess, frame) }
+	let port = match server.Start("127.0.0.1", 0u16) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("start text mock server failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		server.Shutdown()
+	}
+
+	var client = MemcachedSocketClient.New(.Text, limits)
+	match client.Connect("127.0.0.1:" + (port as I64).ToString()) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("text connect failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		client.Close()
+	}
+
+	match client.Set("t1", b"alpha", 1u32, 60) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("text Set t1 failed: " + e.ToString())
+	}
+	match client.Set("t2", b"beta", 2u32, 60) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("text Set t2 failed: " + e.ToString())
+	}
+	match client.GetMulti(["t1", "nope", "t2"]) {
+		.Ok(m) => {
+			t.Equal(m.Len(), 2, "text GetMulti count")
+			match m.Get("t1") {
+				.Some(it) => t.Equal(String.FromBytes(it.value.AsSlice()), "alpha", "text multi t1")
+				.None => t.Fail("text multi missing t1")
+			}
+			match m.Get("t2") {
+				.Some(it) => t.Equal(String.FromBytes(it.value.AsSlice()), "beta", "text multi t2")
+				.None => t.Fail("text multi missing t2")
+			}
+		}
+		.Err(e) => t.Fail("text GetMulti failed: " + e.ToString())
+	}
+	match client.Set("num", b"40", 0u32, 60) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("text set num failed: " + e.ToString())
+	}
+	match client.Incr("num", 2u64) {
+		.Ok(v) => t.Equal(v, 42u64, "text Incr")
+		.Err(e) => t.Fail("text Incr failed: " + e.ToString())
+	}
+	match client.Delete("t1") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("text Delete failed: " + e.ToString())
+	}
+	match client.FlushAll() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("text FlushAll failed: " + e.ToString())
+	}
+}
+
+@Test
+fun TestMemcachedSmartSocketCustomTransportE2E(t: ^testing.Test) {
+	let limits = MemcachedLimits.Default()
+	let storeMu = NewMockMcStore()
+	var server = MemcachedSocketServer.New(.Binary, limits) { sess, frame => HandleMockBinaryFrame(storeMu, sess, frame) }
+		.WithTransportAdapter(WrapTcpAsCustomTransport)
+
+	let port = match server.Start("127.0.0.1", 0u16) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("start custom-transport server failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		server.Shutdown()
+	}
+
+	var client = MemcachedSocketClient.New(.Binary, limits)
+		.WithCustomTransport(WrapTcpAsCustomTransport)
+	match client.Connect("127.0.0.1:" + (port as I64).ToString()) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("custom-transport connect failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		client.Close()
+	}
+
+	match client.Set("tls-key", b"wrapped-secret", 3u32, 60) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("custom-transport Set failed: " + e.ToString())
+	}
+	match client.GetMulti(["tls-key", "absent"]) {
+		.Ok(m) => {
+			t.Equal(m.Len(), 1, "custom-transport GetMulti len")
+			match m.Get("tls-key") {
+				.Some(it) => t.Equal(String.FromBytes(it.value.AsSlice()), "wrapped-secret", "custom-transport value")
+				.None => t.Fail("custom-transport missing tls-key")
+			}
+		}
+		.Err(e) => t.Fail("custom-transport GetMulti failed: " + e.ToString())
+	}
+}
+
+@Bench
+fun BenchMemcachedBinaryProtocolDecode(b: ^testing.Bench) {
+	let limits = MemcachedLimits.Default()
+	let dec = MemcachedBinaryProtocol(BIN_MAGIC_RES, limits).decode
+	let extras = List[U8].WithCapacity(4)
+	AppendU32BE(extras, 42u32)
+	let payload = List[U8].WithCapacity(128)
+	var i: I64 = 0
+	for i < 128 {
+		payload.Push((i * 17 % 90 + 33) as U8)
+		i += 1
+	}
+	let sh = match EncodeBinaryFrameShared(
+		BIN_MAGIC_RES,
+		BIN_OP_GET,
+		BIN_STATUS_OK,
+		extras.AsSlice(),
+		b"bench:key",
+		payload.AsSlice(),
+		7u32,
+		99u64,
+	) {
+		.Ok(s) => s
+		.Err(_) => panic "bench encode failed"
+	}
+	let raw = sh.AsSlice()
+	let rb = box smart_socket.ReadBuffer.New(256, 4096)
+	b.SetBytes(raw.Len())
+	b.Iter { =>
+		(*rb).Clear()
+		_ = (*rb).Append(raw)
+		match dec(var *rb) {
+			.Ok(opt) => match opt {
+				.Some(f) => b.Keep(f.value.Len())
+				.None => b.Keep(0)
+			}
+			.Err(_) => b.Keep(-1)
+		}
+	}
+}

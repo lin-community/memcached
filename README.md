@@ -8,7 +8,8 @@ Provides Sans-IO codecs for both the **ASCII text protocol** and the **binary pr
 
 ## Features
 
-- **Zero dependencies & pure Lin**: No FFI, no `unsafe`, works on any target for the Sans-IO codecs (`src/errors.lin`, `src/text_proto.lin`, `src/bin_proto.lin`) and isolates socket I/O in `src/client.lin`.
+- **Pure Lin**: No FFI, no `unsafe`; Sans-IO codecs (`src/errors.lin`, `src/text_proto.lin`, `src/bin_proto.lin`, `src/ring_pool.lin`) compile cleanly on `wasm32-wasi`, while `HAS_NET` isolates both the `std.net` client (`src/client.lin`) and the `smart-socket ^0.2.3` transport adapter (`src/smart_socket_transport.lin`).
+- **`smart-socket` framing & transport adapter (`HAS_NET`)**: `MemcachedBinaryProtocol` (zero-copy 24-byte header `PeekBinaryHeaderLengthField` on `ReadBuffer`), `MemcachedTextProtocol`, unified `MemcachedSocketProtocol` / `MemcachedProtocol.SocketProtocol`, `SharedBytes` multi-get batching (`EncodeBinaryGetMultiShared`, `EncodeTextGetMultiShared`), `MemcachedSocketClient` / `MemcachedSocketServer`, and TLS/`CustomTransport` hooks (`WithTls`, `WithCustomTransport`, `WithTransportAdapter`).
 - **Dual protocol support**: `MemcachedProtocol.Text` and `MemcachedProtocol.Binary`.
 - **Strict key validation**: Enforces `1..250` bytes and rejects whitespace, CR, LF, NUL, and control bytes (`< 0x21` or `0x7f`) before encoding.
 - **Pre-allocation limits**: Validates `maxValueBytes` on declared text `VALUE` lengths and binary `bodyLen` headers *before* waiting for the rest of the frame or allocating buffers.
@@ -51,6 +52,7 @@ fun Example() -> Unit ! memcached.MemcachedError {
 
 - Types: `MemcachedErrorKind`, `MemcachedError`, `MemcachedProtocol` (`Text`, `Binary`), `MemcachedItem`, `MemcachedLimits`
 - Client (`HAS_NET`): `Connect(addr, proto, limits)`, `MemcachedClient.FromStream`, `Get`, `GetMulti`, `Set`, `Add`, `Replace`, `Delete`, `Incr`, `Decr`, `FlushAll`, `SaslPlainAuth`, `Quit`, `Close`
+- `smart-socket` Adapter (`HAS_NET`): `MemcachedTextFrame`, `MemcachedFrame`, `PeekBinaryHeaderLengthField`, `MemcachedBinaryProtocol`, `MemcachedTextProtocol`, `MemcachedSocketProtocol`, `MemcachedProtocol.SocketProtocol`, `EncodeBinaryGetMultiShared`, `EncodeTextGetMultiShared`, `EncodeBinaryFrameShared`, `MemcachedSocketClient` (`WithTls`, `WithCustomTransport`, `GetMulti`, etc.), `MemcachedSocketServer` (`WithTransportAdapter`)
 - Pool & ring: `PoolStats`, `MemcachedPool` (`New`, `Acquire`, `Release`, `GetMulti`, `Stats`, `Close`), `ConsistentHashRing` (`New`, `AddNode`, `RemoveNode`, `NodeCount`, `VirtualNodeCount`, `PickNode`, `GroupKeysByNode`)
 - Multi-get & SASL PLAIN codecs: `BIN_OP_GETQ`, `BIN_OP_NOOP`, `BIN_OP_SASL_LIST_MECHS`, `BIN_OP_SASL_AUTH`, `BIN_STATUS_AUTH_ERROR`, `BIN_STATUS_AUTH_CONTINUE`, `MAX_MULTI_GET_KEYS`, `MAX_VIRTUAL_NODES`, `TextMultiGetResult`, `BinaryMultiGetResult`, `EncodeTextGetMulti`, `DecodeTextGetMulti`, `EncodeBinaryGetMulti`, `DecodeBinaryGetMulti`, `EncodeBinarySaslListMechs`, `DecodeBinarySaslListMechsResponse`, `EncodeBinarySaslPlainAuth`, `DecodeBinarySaslAuthResponse`
 - Sans-IO text codec: `EncodeTextGet`, `EncodeTextGets`, `EncodeTextSet`, `EncodeTextAdd`, `EncodeTextReplace`, `EncodeTextStoreInto`, `EncodeTextDelete`, `EncodeTextIncr`, `EncodeTextDecr`, `EncodeTextFlushAll`, `EncodeTextQuit`, `DecodeTextGet`, `DecodeTextStore`, `DecodeTextDelete`, `DecodeTextCounter`, `DecodeTextFlushAll`
