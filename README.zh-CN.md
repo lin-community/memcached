@@ -1,6 +1,8 @@
 # memcached
 
-零依赖纯 Lin Memcached 客户端，面向 [Lin](https://github.com/linlang-dev/lin)（`>=0.20.0`）。
+[English](README.md) | 简体中文
+
+零依赖纯 Lin Memcached 客户端，面向 [Lin](https://github.com/linlang-dev/lin)（`>=0.22.0`）。
 
 内置 **ASCII 文本协议** 与 **二进制协议（`0x80` 请求 / `0x81` 响应，24 字节头）** 的 Sans-IO 编解码器，以及隔离在 `@file:When(BuildTarget.HAS_NET)` 下的 TCP 客户端，提供严格键校验与分配前长度预算保护。
 
@@ -10,7 +12,8 @@
 - **双协议支持**：`MemcachedProtocol.Text` 与 `MemcachedProtocol.Binary`。
 - **严格键校验**：强制长度 `1..250` 字节，编码前拦截空白字符、CR、LF、NUL 以及全部控制字节（`< 0x21` 或 `0x7f`）。
 - **分配前硬预算**：在等待完整载荷或分配缓冲区 *之前*，严格校验文本 `VALUE` 声明长度与二进制帧 `bodyLen`。
-- **常用命令齐全**：`Connect`、`Get`、`Set`、`Add`、`Replace`、`Delete`、`Incr`、`Decr`、`FlushAll`、`Quit` 以及幂等 `Close`。
+- **常用命令齐全**：`Connect`、`Get`、`GetMulti`、`Set`、`Add`、`Replace`、`Delete`、`Incr`、`Decr`、`FlushAll`、`SaslPlainAuth`、`Quit` 以及幂等 `Close`。
+- **一致性哈希、连接池与批量 GetMulti**：提供 `ConsistentHashRing`（虚拟节点上限 `MAX_VIRTUAL_NODES = 4096`，支持 `GroupKeysByNode`）、线程安全 `MemcachedPool`（`Acquire`、`Release`、`GetMulti`、`Stats`、`Close`）、文本/二进制 `GetMulti` 批量编解码（`EncodeTextGetMulti`、`DecodeTextGetMulti`、`EncodeBinaryGetMulti`、`DecodeBinaryGetMulti`，统一强制聚合预算上限 `maxBatchBytes = min(limits.maxValueBytes * 64, I64_MAX)`）以及二进制 SASL PLAIN 认证编解码（`EncodeBinarySaslListMechs`、`DecodeBinarySaslListMechsResponse`、`EncodeBinarySaslPlainAuth`、`DecodeBinarySaslAuthResponse`）。
 - **结构化错误**：`MemcachedError` 与 `MemcachedErrorKind`（`InvalidKey`、`NotFound`、`NotStored`、`Exists`、`Protocol`、`LimitExceeded`、`Timeout`、`Io`）。
 
 ## 快速开始
@@ -19,7 +22,7 @@
 
 ```toml
 [dependencies]
-"lin-community/memcached" = ">=0.1.0"
+"lin-community/memcached" = "0.1.2"
 ```
 
 使用示例：
@@ -47,7 +50,9 @@ fun Example() -> Unit ! memcached.MemcachedError {
 ## 公开 API 概览
 
 - 核心类型：`MemcachedErrorKind`、`MemcachedError`、`MemcachedProtocol`（`Text`、`Binary`）、`MemcachedItem`、`MemcachedLimits`
-- TCP 客户端（`HAS_NET`）：`Connect(addr, proto, limits)`、`MemcachedClient.FromStream`、`Get`、`Set`、`Add`、`Replace`、`Delete`、`Incr`、`Decr`、`FlushAll`、`Quit`、`Close`
+- TCP 客户端（`HAS_NET`）：`Connect(addr, proto, limits)`、`MemcachedClient.FromStream`、`Get`、`GetMulti`、`Set`、`Add`、`Replace`、`Delete`、`Incr`、`Decr`、`FlushAll`、`SaslPlainAuth`、`Quit`、`Close`
+- 连接池与一致性哈希环：`PoolStats`、`MemcachedPool`（`New`、`Acquire`、`Release`、`GetMulti`、`Stats`、`Close`）、`ConsistentHashRing`（`New`、`AddNode`、`RemoveNode`、`NodeCount`、`VirtualNodeCount`、`PickNode`、`GroupKeysByNode`）
+- 批量 GetMulti 与 SASL PLAIN 编解码：`BIN_OP_GETQ`、`BIN_OP_NOOP`、`BIN_OP_SASL_LIST_MECHS`、`BIN_OP_SASL_AUTH`、`BIN_STATUS_AUTH_ERROR`、`BIN_STATUS_AUTH_CONTINUE`、`MAX_MULTI_GET_KEYS`、`MAX_VIRTUAL_NODES`、`TextMultiGetResult`、`BinaryMultiGetResult`、`EncodeTextGetMulti`、`DecodeTextGetMulti`、`EncodeBinaryGetMulti`、`DecodeBinaryGetMulti`、`EncodeBinarySaslListMechs`、`DecodeBinarySaslListMechsResponse`、`EncodeBinarySaslPlainAuth`、`DecodeBinarySaslAuthResponse`
 - Sans-IO 文本协议：`EncodeTextGet`、`EncodeTextGets`、`EncodeTextSet`、`EncodeTextAdd`、`EncodeTextReplace`、`EncodeTextStoreInto`、`EncodeTextDelete`、`EncodeTextIncr`、`EncodeTextDecr`、`EncodeTextFlushAll`、`EncodeTextQuit`、`DecodeTextGet`、`DecodeTextStore`、`DecodeTextDelete`、`DecodeTextCounter`、`DecodeTextFlushAll`
 - Sans-IO 二进制协议：`BinaryHeader`、`BinaryFrame`、`EncodeBinaryHeaderInto`、`EncodeBinaryFrameInto`、`EncodeBinaryGet`、`EncodeBinarySet`、`EncodeBinaryAdd`、`EncodeBinaryReplace`、`EncodeBinaryStoreInto`、`EncodeBinaryDelete`、`EncodeBinaryCounter`、`EncodeBinaryFlushAll`、`EncodeBinaryQuit`、`DecodeBinaryHeader`、`DecodeBinaryFrame`、`DecodeBinaryGetResponse`、`DecodeBinaryStatusResponse`、`DecodeBinaryCounterResponse`、`BinaryStatusToError`
 - 校验辅助函数：`ValidateKey`、`ValidateKeyBytes`、`ValidateTtlSec`、`ValidateValueLen`
@@ -65,10 +70,8 @@ fun Example() -> Unit ! memcached.MemcachedError {
 
 ## Known Limitations（已知限制）
 
-- 暂不支持 SASL 认证。
 - 暂不内置 TLS 加密隧道（如需加密传输，可在外层配合 `tls` 包或反向代理隧道）。
-- 仅提供单连接客户端；一致性哈希分片与连接池由调用方在外层组合。
-- 仅支持单键 `Get`（暂未封装批量 `get k1 k2` 辅助方法）。
+- SASL 认证目前仅覆盖二进制协议 `PLAIN` 机制（`SaslPlainAuth`）。
 
 ## 许可证
 

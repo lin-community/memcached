@@ -1,6 +1,8 @@
 # memcached
 
-Zero-dependency pure-Lin Memcached client for [Lin](https://github.com/linlang-dev/lin) (`>=0.20.0`).
+English | [简体中文](README.zh-CN.md)
+
+Zero-dependency pure-Lin Memcached client for [Lin](https://github.com/linlang-dev/lin) (`>=0.22.0`).
 
 Provides Sans-IO codecs for both the **ASCII text protocol** and the **binary protocol (`0x80` request / `0x81` response, 24-byte header)** alongside a TCP client (`@file:When(BuildTarget.HAS_NET)`) featuring strict key validation and pre-allocation payload budget enforcement.
 
@@ -10,7 +12,8 @@ Provides Sans-IO codecs for both the **ASCII text protocol** and the **binary pr
 - **Dual protocol support**: `MemcachedProtocol.Text` and `MemcachedProtocol.Binary`.
 - **Strict key validation**: Enforces `1..250` bytes and rejects whitespace, CR, LF, NUL, and control bytes (`< 0x21` or `0x7f`) before encoding.
 - **Pre-allocation limits**: Validates `maxValueBytes` on declared text `VALUE` lengths and binary `bodyLen` headers *before* waiting for the rest of the frame or allocating buffers.
-- **Complete core operations**: `Connect`, `Get`, `Set`, `Add`, `Replace`, `Delete`, `Incr`, `Decr`, `FlushAll`, `Quit`, and idempotent `Close`.
+- **Complete core operations**: `Connect`, `Get`, `GetMulti`, `Set`, `Add`, `Replace`, `Delete`, `Incr`, `Decr`, `FlushAll`, `SaslPlainAuth`, `Quit`, and idempotent `Close`.
+- **Consistent hashing, pooling & pipelined multi-get**: `ConsistentHashRing` (bounded virtual nodes up to `MAX_VIRTUAL_NODES = 4096` and `GroupKeysByNode`), thread-safe `MemcachedPool` (`Acquire`, `Release`, `GetMulti`, `Stats`, `Close`), text/binary `GetMulti` (`EncodeTextGetMulti`, `DecodeTextGetMulti`, `EncodeBinaryGetMulti`, `DecodeBinaryGetMulti` enforcing an aggregate `maxBatchBytes = min(limits.maxValueBytes * 64, I64_MAX)` cap), and binary SASL PLAIN codecs (`EncodeBinarySaslListMechs`, `DecodeBinarySaslListMechsResponse`, `EncodeBinarySaslPlainAuth`, `DecodeBinarySaslAuthResponse`).
 - **Structured errors**: `MemcachedError` with `MemcachedErrorKind` (`InvalidKey`, `NotFound`, `NotStored`, `Exists`, `Protocol`, `LimitExceeded`, `Timeout`, `Io`).
 
 ## Quick Start
@@ -19,7 +22,7 @@ Add to `lin.toml`:
 
 ```toml
 [dependencies]
-"lin-community/memcached" = ">=0.1.0"
+"lin-community/memcached" = "0.1.2"
 ```
 
 Example usage:
@@ -47,7 +50,9 @@ fun Example() -> Unit ! memcached.MemcachedError {
 ## Public API Overview
 
 - Types: `MemcachedErrorKind`, `MemcachedError`, `MemcachedProtocol` (`Text`, `Binary`), `MemcachedItem`, `MemcachedLimits`
-- Client (`HAS_NET`): `Connect(addr, proto, limits)`, `MemcachedClient.FromStream`, `Get`, `Set`, `Add`, `Replace`, `Delete`, `Incr`, `Decr`, `FlushAll`, `Quit`, `Close`
+- Client (`HAS_NET`): `Connect(addr, proto, limits)`, `MemcachedClient.FromStream`, `Get`, `GetMulti`, `Set`, `Add`, `Replace`, `Delete`, `Incr`, `Decr`, `FlushAll`, `SaslPlainAuth`, `Quit`, `Close`
+- Pool & ring: `PoolStats`, `MemcachedPool` (`New`, `Acquire`, `Release`, `GetMulti`, `Stats`, `Close`), `ConsistentHashRing` (`New`, `AddNode`, `RemoveNode`, `NodeCount`, `VirtualNodeCount`, `PickNode`, `GroupKeysByNode`)
+- Multi-get & SASL PLAIN codecs: `BIN_OP_GETQ`, `BIN_OP_NOOP`, `BIN_OP_SASL_LIST_MECHS`, `BIN_OP_SASL_AUTH`, `BIN_STATUS_AUTH_ERROR`, `BIN_STATUS_AUTH_CONTINUE`, `MAX_MULTI_GET_KEYS`, `MAX_VIRTUAL_NODES`, `TextMultiGetResult`, `BinaryMultiGetResult`, `EncodeTextGetMulti`, `DecodeTextGetMulti`, `EncodeBinaryGetMulti`, `DecodeBinaryGetMulti`, `EncodeBinarySaslListMechs`, `DecodeBinarySaslListMechsResponse`, `EncodeBinarySaslPlainAuth`, `DecodeBinarySaslAuthResponse`
 - Sans-IO text codec: `EncodeTextGet`, `EncodeTextGets`, `EncodeTextSet`, `EncodeTextAdd`, `EncodeTextReplace`, `EncodeTextStoreInto`, `EncodeTextDelete`, `EncodeTextIncr`, `EncodeTextDecr`, `EncodeTextFlushAll`, `EncodeTextQuit`, `DecodeTextGet`, `DecodeTextStore`, `DecodeTextDelete`, `DecodeTextCounter`, `DecodeTextFlushAll`
 - Sans-IO binary codec: `BinaryHeader`, `BinaryFrame`, `EncodeBinaryHeaderInto`, `EncodeBinaryFrameInto`, `EncodeBinaryGet`, `EncodeBinarySet`, `EncodeBinaryAdd`, `EncodeBinaryReplace`, `EncodeBinaryStoreInto`, `EncodeBinaryDelete`, `EncodeBinaryCounter`, `EncodeBinaryFlushAll`, `EncodeBinaryQuit`, `DecodeBinaryHeader`, `DecodeBinaryFrame`, `DecodeBinaryGetResponse`, `DecodeBinaryStatusResponse`, `DecodeBinaryCounterResponse`, `BinaryStatusToError`
 - Validation helpers: `ValidateKey`, `ValidateKeyBytes`, `ValidateTtlSec`, `ValidateValueLen`
@@ -65,10 +70,8 @@ Measured with `lin bench . --samples 5 --time 200ms` (`lin 0.20.2`, `aarch64-mac
 
 ## Known Limitations
 
-- Does not implement SASL authentication.
 - Does not include built-in TLS transport (wrap with an external TLS stream/tunnel if needed).
-- Single-connection client only; consistent-hashing clusters and connection pooling should be layered outside this package.
-- Single-key `Get` only (no multi-key `get k1 k2` batching helper yet).
+- SASL support currently covers the binary `PLAIN` mechanism only (`SaslPlainAuth`).
 
 ## License
 
