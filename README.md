@@ -23,7 +23,7 @@ Add to `lin.toml`:
 
 ```toml
 [dependencies]
-"lin-community/memcached" = "0.1.2"
+"lin-community/memcached" = "0.1.4"
 ```
 
 Example usage:
@@ -55,20 +55,24 @@ fun Example() -> Unit ! memcached.MemcachedError {
 - `smart-socket` Adapter (`HAS_NET`): `MemcachedTextFrame`, `MemcachedFrame`, `PeekBinaryHeaderLengthField`, `MemcachedBinaryProtocol`, `MemcachedTextProtocol`, `MemcachedSocketProtocol`, `MemcachedProtocol.SocketProtocol`, `EncodeBinaryGetMultiShared`, `EncodeTextGetMultiShared`, `EncodeBinaryFrameShared`, `MemcachedSocketClient` (`WithTls`, `WithCustomTransport`, `GetMulti`, etc.), `MemcachedSocketServer` (`WithTransportAdapter`)
 - Pool & ring: `PoolStats`, `MemcachedPool` (`New`, `Acquire`, `Release`, `GetMulti`, `Stats`, `Close`), `ConsistentHashRing` (`New`, `AddNode`, `RemoveNode`, `NodeCount`, `VirtualNodeCount`, `PickNode`, `GroupKeysByNode`)
 - Multi-get & SASL PLAIN codecs: `BIN_OP_GETQ`, `BIN_OP_NOOP`, `BIN_OP_SASL_LIST_MECHS`, `BIN_OP_SASL_AUTH`, `BIN_STATUS_AUTH_ERROR`, `BIN_STATUS_AUTH_CONTINUE`, `MAX_MULTI_GET_KEYS`, `MAX_VIRTUAL_NODES`, `TextMultiGetResult`, `BinaryMultiGetResult`, `EncodeTextGetMulti`, `DecodeTextGetMulti`, `EncodeBinaryGetMulti`, `DecodeBinaryGetMulti`, `EncodeBinarySaslListMechs`, `DecodeBinarySaslListMechsResponse`, `EncodeBinarySaslPlainAuth`, `DecodeBinarySaslAuthResponse`
-- Sans-IO text codec: `EncodeTextGet`, `EncodeTextGets`, `EncodeTextSet`, `EncodeTextAdd`, `EncodeTextReplace`, `EncodeTextStoreInto`, `EncodeTextDelete`, `EncodeTextIncr`, `EncodeTextDecr`, `EncodeTextFlushAll`, `EncodeTextQuit`, `DecodeTextGet`, `DecodeTextStore`, `DecodeTextDelete`, `DecodeTextCounter`, `DecodeTextFlushAll`
-- Sans-IO binary codec: `BinaryHeader`, `BinaryFrame`, `EncodeBinaryHeaderInto`, `EncodeBinaryFrameInto`, `EncodeBinaryGet`, `EncodeBinarySet`, `EncodeBinaryAdd`, `EncodeBinaryReplace`, `EncodeBinaryStoreInto`, `EncodeBinaryDelete`, `EncodeBinaryCounter`, `EncodeBinaryFlushAll`, `EncodeBinaryQuit`, `DecodeBinaryHeader`, `DecodeBinaryFrame`, `DecodeBinaryGetResponse`, `DecodeBinaryStatusResponse`, `DecodeBinaryCounterResponse`, `BinaryStatusToError`
+- Sans-IO text codec: `TextGetSpan`, `DecodeTextGetSpan`, `EncodeTextGet`, `EncodeTextGets`, `EncodeTextSet`, `EncodeTextAdd`, `EncodeTextReplace`, `EncodeTextStoreInto`, `EncodeTextDelete`, `EncodeTextIncr`, `EncodeTextDecr`, `EncodeTextFlushAll`, `EncodeTextQuit`, `DecodeTextGet`, `DecodeTextStore`, `DecodeTextDelete`, `DecodeTextCounter`, `DecodeTextFlushAll`
+- Sans-IO binary codec: `BinaryHeader`, `BinaryFrame`, `BinaryFrameSpan`, `BinaryGetSpan`, `EncodeBinaryHeaderInto`, `EncodeBinaryFrameInto`, `EncodeBinaryGet`, `EncodeBinarySet`, `EncodeBinaryAdd`, `EncodeBinaryReplace`, `EncodeBinaryStoreInto`, `EncodeBinaryDelete`, `EncodeBinaryCounter`, `EncodeBinaryFlushAll`, `EncodeBinaryQuit`, `DecodeBinaryHeader`, `DecodeBinaryFrame`, `DecodeBinaryFrameSpan`, `DecodeBinaryGetResponse`, `DecodeBinaryGetResponseSpan`, `DecodeBinaryStatusResponse`, `DecodeBinaryCounterResponse`, `BinaryStatusToError`
 - Validation helpers: `ValidateKey`, `ValidateKeyBytes`, `ValidateTtlSec`, `ValidateValueLen`
 
 ## Performance Baselines
 
-Measured with `lin bench . --samples 5 --time 200ms` (`lin 0.20.2`, `aarch64-macos`):
+Measured with `lin bench . --samples 5 --time 200ms` on Apple M6 (`aarch64-macos`, `Lin 0.22.0-rc.1`), comparing `0.1.3` baseline against `0.1.4` (single-copy 24B/32B binary header+extras packing, zero-pin BE reads & short-slice `BytesEqual`, `END\r\n` fast path, and zero-alloc `DecodeTextGetSpan` / `DecodeBinaryFrameSpan` / `DecodeBinaryGetResponseSpan`):
 
-| Benchmark | Median | +/- | Mean | Throughput | B/op | allocs/op |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `BenchEncodeTextSet` | 948.6 ns | 8.8% | 952.8 ns | 257.4 MB/s | 0 B | 0 |
-| `BenchDecodeTextValue` | 8.5 us | 5.7% | 8.5 us | 28.6 MB/s | 561 B | 6 |
-| `BenchEncodeBinarySet` | 1.4 us | 4.3% | 1.4 us | 168.7 MB/s | 0 B | 0 |
-| `BenchDecodeBinaryGet` | 6.6 us | 15.4% | 7.1 us | 36.9 MB/s | 456 B | 7 |
+| Benchmark | `0.1.3` Median | `0.1.4` Median | Throughput (`0.1.4`) | Allocs (`0.1.4`) | Speedup |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `BenchEncodeTextSet` | `276.3 ns` | `287.9 ns` | `848.0 MB/s` | `0 B / 0` | `0.96×` |
+| `BenchDecodeTextValue` | `764.6 ns` | `735.8 ns` | `331.8 MB/s` | `326 B / 3` | `1.04×` |
+| `BenchDecodeTextValueSpan` (zero-alloc) | `764.6 ns`* | `305.9 ns` | `798.1 MB/s` | `0 B / 0` | `2.50×` |
+| `BenchEncodeBinarySet` | `398.4 ns` | `173.8 ns` | `1.37 GB/s` | `0 B / 0` | `2.29×` |
+| `BenchDecodeBinaryGet` | `474.8 ns` | `481.5 ns` | `507.1 MB/s` | `325 B / 3` | `0.99×` |
+| `BenchDecodeBinaryGetSpan` (zero-alloc) | `474.8 ns`* | `138.5 ns` | `1.72 GB/s` | `0 B / 0` | `3.43×` |
+
+*\*Compared against the `0.1.3` allocating decode baseline over the identical 256-byte reply.*
 
 ## Known Limitations
 

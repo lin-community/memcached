@@ -132,3 +132,85 @@ fun TestBinaryTruncatedHeaderAndMalformedPayloadBoundaries(t: ^testing.Test) {
 		.Ok(_) => t.Assert(false, "binary counter with 4-byte payload must fail")
 	}
 }
+
+@Test
+fun TestZeroAllocTextAndBinarySpanDecodersParityAndAdversarial(t: ^testing.Test) {
+	let limits = MemcachedLimits{ maxValueBytes: 128; ioTimeoutMs: 5000 }
+
+	// 1. DecodeTextGetSpan hit, miss, partial, and adversarial rejection
+	let hit = b"VALUE session:42 17 5 999\r\nhello\r\nEND\r\n"
+	match t.AssertOk(DecodeTextGetSpan(hit, limits)) {
+		.Some(sp) => {
+			t.Assert(sp.found)
+			t.Equal(String.FromBytes(hit[sp.keyStart..sp.keyStart + sp.keyLen]), "session:42")
+			t.Equal(String.FromBytes(hit[sp.valueStart..sp.valueStart + sp.valueLen]), "hello")
+			t.Equal(sp.flags, 17u32)
+			t.Equal(sp.cas, 999u64)
+			t.Equal(sp.consumed, hit.Len())
+		}
+		.None => t.Assert(false, "expected text hit span")
+	}
+	match t.AssertOk(DecodeTextGetSpan(b"END\r\n", limits)) {
+		.Some(sp) => {
+			t.Assert(!sp.found)
+			t.Equal(sp.consumed, 5)
+		}
+		.None => t.Assert(false, "expected text miss span")
+	}
+	// Oversized text VALUE fails closed before buffering
+	match DecodeTextGetSpan(b"VALUE k1 0 512\r\n", limits) {
+		.Err(e) => t.Equal(e.kind.ToString(), "limit exceeded")
+		.Ok(_) => t.Assert(false, "oversized VALUE must fail closed")
+	}
+	// Smuggled second VALUE fails closed
+	match DecodeTextGetSpan(b"VALUE k1 0 2\r\nhi\r\nVALUE k2 0 2\r\nno\r\nEND\r\n", limits) {
+		.Err(e) => t.Equal(e.kind.ToString(), "protocol")
+		.Ok(_) => t.Assert(false, "smuggled second VALUE must fail closed")
+	}
+
+	// 2. DecodeBinaryFrameSpan & DecodeBinaryGetResponseSpan parity + adversarial
+	let binBuf = List[U8].WithCapacity(128)
+	let extras: List[U8] = []
+	AppendU32BE(extras, 77u32)
+	t.AssertOk(EncodeBinaryFrameInto(
+		binBuf,
+		BIN_MAGIC_RES,
+		BIN_OP_GET,
+		BIN_STATUS_OK,
+		extras.AsSlice(),
+		b"k-bin",
+		b"payload-99",
+		123u32,
+		5555u64,
+	))
+	match t.AssertOk(DecodeBinaryFrameSpan(binBuf.AsSlice(), BIN_MAGIC_RES, limits)) {
+		.Some(fs) => {
+			t.Equal(fs.extrasLen, 4)
+			t.Equal(String.FromBytes(binBuf.AsSlice()[fs.keyStart..fs.keyStart + fs.keyLen]), "k-bin")
+			t.Equal(String.FromBytes(binBuf.AsSlice()[fs.valueStart..fs.valueStart + fs.valueLen]), "payload-99")
+			t.Equal(fs.consumed, binBuf.Len())
+		}
+		.None => t.Assert(false, "expected binary frame span")
+	}
+	match t.AssertOk(DecodeBinaryGetResponseSpan(binBuf.AsSlice(), 123u32, limits)) {
+		.Some(gs) => {
+			t.Equal(gs.flags, 77u32)
+			t.Equal(gs.cas, 5555u64)
+			t.Equal(String.FromBytes(binBuf.AsSlice()[gs.keyStart..gs.keyStart + gs.keyLen]), "k-bin")
+			t.Equal(String.FromBytes(binBuf.AsSlice()[gs.valueStart..gs.valueStart + gs.valueLen]), "payload-99")
+			t.Equal(gs.consumed, binBuf.Len())
+		}
+		.None => t.Assert(false, "expected binary get span")
+	}
+	// Opaque mismatch rejected
+	match DecodeBinaryGetResponseSpan(binBuf.AsSlice(), 999u32, limits) {
+		.Err(e) => t.Equal(e.kind.ToString(), "protocol")
+		.Ok(_) => t.Assert(false, "opaque mismatch must fail")
+	}
+	// Oversized binary bodyLen rejected before buffering
+	let tinyLim = MemcachedLimits{ maxValueBytes: 4; ioTimeoutMs: 5000 }
+	match DecodeBinaryGetResponseSpan(binBuf.AsSlice(), 123u32, tinyLim) {
+		.Err(e) => t.Equal(e.kind.ToString(), "limit exceeded")
+		.Ok(_) => t.Assert(false, "oversized binary value must fail closed")
+	}
+}

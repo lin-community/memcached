@@ -1,5 +1,21 @@
 //! Sans-IO Memcached ASCII text protocol encoder and decoder.
 
+/// Zero-copy span result for a decoded single-key text-protocol `get`/`gets` reply.
+///
+/// When `found` is `false` (an `END` cache miss), `keyStart`/`keyLen`/`valueStart`/`valueLen` are `0`.
+/// When `found` is `true`, `buf[keyStart..keyStart + keyLen]` and `buf[valueStart..valueStart + valueLen]`
+/// point directly into the caller's input slice with zero heap allocations.
+pub struct TextGetSpan {
+	pub found: Bool
+	pub keyStart: I64
+	pub keyLen: I64
+	pub valueStart: I64
+	pub valueLen: I64
+	pub flags: U32
+	pub cas: U64
+	pub consumed: I64
+}
+
 pub struct TextGetResult {
 	pub item: ?MemcachedItem
 	pub consumed: I64
@@ -128,22 +144,35 @@ fun StartsWithBytes(hay: Slice[U8], prefix: Slice[U8]) -> Bool {
 }
 
 fun CheckTextErrorLine(line: Slice[U8]) -> ?MemcachedError {
-	if BytesEqual(line, b"ERROR") {
-		return .Some(MemcachedError.Protocol("ERROR"))
+	let n = line.Len()
+	if n < 5 {
+		return .None
 	}
-	if StartsWithBytes(line, b"CLIENT_ERROR ") {
-		let msg = String.FromBytes(line[13..line.Len()])
-		return .Some(MemcachedError.Protocol("CLIENT_ERROR " + msg))
+	let b0 = line[0]
+	if b0 == b'E' {
+		if n == 5 && BytesEqual(line, b"ERROR") {
+			return .Some(MemcachedError.Protocol("ERROR"))
+		}
+		return .None
 	}
-	if BytesEqual(line, b"CLIENT_ERROR") {
-		return .Some(MemcachedError.Protocol("CLIENT_ERROR"))
+	if b0 == b'C' {
+		if StartsWithBytes(line, b"CLIENT_ERROR ") {
+			let msg = String.FromBytes(line[13..n])
+			return .Some(MemcachedError.Protocol("CLIENT_ERROR " + msg))
+		}
+		if n == 12 && BytesEqual(line, b"CLIENT_ERROR") {
+			return .Some(MemcachedError.Protocol("CLIENT_ERROR"))
+		}
+		return .None
 	}
-	if StartsWithBytes(line, b"SERVER_ERROR ") {
-		let msg = String.FromBytes(line[13..line.Len()])
-		return .Some(MemcachedError.Protocol("SERVER_ERROR " + msg))
-	}
-	if BytesEqual(line, b"SERVER_ERROR") {
-		return .Some(MemcachedError.Protocol("SERVER_ERROR"))
+	if b0 == b'S' {
+		if StartsWithBytes(line, b"SERVER_ERROR ") {
+			let msg = String.FromBytes(line[13..n])
+			return .Some(MemcachedError.Protocol("SERVER_ERROR " + msg))
+		}
+		if n == 12 && BytesEqual(line, b"SERVER_ERROR") {
+			return .Some(MemcachedError.Protocol("SERVER_ERROR"))
+		}
 	}
 	.None
 }
@@ -187,6 +216,7 @@ pub fun EncodeTextStoreInto(
 	try ValidateKey(key)
 	try ValidateTtlSec(ttlSec)
 	try ValidateValueLen(val.Len(), limits)
+	dst.Reserve(cmd.Len() + key.Len() + val.Len() + 40)
 	dst.AppendSlice(cmd)
 	dst.Push(b' ')
 	dst.AppendSlice(key.Bytes())
@@ -196,9 +226,13 @@ pub fun EncodeTextStoreInto(
 	AppendU64Ascii(dst, ttlSec as U64)
 	dst.Push(b' ')
 	AppendU64Ascii(dst, val.Len() as U64)
-	dst.AppendSlice(b"\r\n")
-	dst.AppendSlice(val)
-	dst.AppendSlice(b"\r\n")
+	dst.Push(b'\r')
+	dst.Push(b'\n')
+	if val.Len() > 0 {
+		dst.AppendSlice(val)
+	}
+	dst.Push(b'\r')
+	dst.Push(b'\n')
 	.Ok(.())
 }
 
@@ -292,10 +326,10 @@ pub fun EncodeTextQuit() -> List[U8] {
 	dst
 }
 
-/// Decodes a single-key text-protocol `get`/`gets` reply.
-/// Enforces `limits.maxValueBytes` BEFORE allocating the value buffer.
-/// Returns `.Ok(.None)` when more bytes are needed from the transport.
-pub fun DecodeTextGet(buf: Slice[U8], limits: MemcachedLimits) -> ?TextGetResult ! MemcachedError {
+/// Zero-allocation decoder for a single-key text-protocol `get`/`gets` reply.
+/// Enforces all CRLF, NUL, line-length, smuggling, key, and `limits.maxValueBytes` invariants
+/// before returning direct slice offsets into `buf`.
+pub fun DecodeTextGetSpan(buf: Slice[U8], limits: MemcachedLimits) -> ?TextGetSpan ! MemcachedError {
 	try limits.Validate()
 	let firstOpt = try FindBoundedLine(buf, 0, MAX_TEXT_LINE_BYTES)
 	let first = match firstOpt {
@@ -306,14 +340,25 @@ pub fun DecodeTextGet(buf: Slice[U8], limits: MemcachedLimits) -> ?TextGetResult
 	if let .Some(err) = CheckTextErrorLine(line) {
 		return .Err(err)
 	}
-	if BytesEqual(line, b"END") {
-		return .Ok(.Some(TextGetResult{ item: .None; consumed: first.nextPos }))
+	if line.Len() == 3 && line[0] == b'E' && line[1] == b'N' && line[2] == b'D' {
+		return .Ok(.Some(TextGetSpan{
+			found: false
+			keyStart: 0
+			keyLen: 0
+			valueStart: 0
+			valueLen: 0
+			flags: 0u32
+			cas: 0u64
+			consumed: first.nextPos
+		}))
 	}
 	let sp = try SplitValueHeaderStrict(line)
 	if (sp.count != 4 && sp.count != 5) || !BytesEqual(line[sp.parts[0].start..sp.parts[0].end], b"VALUE") {
 		return .Err(MemcachedError.Protocol("malformed VALUE header line"))
 	}
-	let keySlice = line[sp.parts[1].start..sp.parts[1].end]
+	let keyStart = sp.parts[1].start
+	let keyEnd = sp.parts[1].end
+	let keySlice = line[keyStart..keyEnd]
 	if !ValidateKeyBytes(keySlice) {
 		return .Err(MemcachedError.Protocol("invalid key in VALUE reply"))
 	}
@@ -328,7 +373,6 @@ pub fun DecodeTextGet(buf: Slice[U8], limits: MemcachedLimits) -> ?TextGetResult
 		.Some(v) => v
 		.None => return .Err(MemcachedError.Protocol("invalid byte length in VALUE reply"))
 	}
-	// Pre-allocation budget check: reject oversized declared payload BEFORE waiting or allocating.
 	if valueLen > limits.maxValueBytes {
 		return .Err(MemcachedError.LimitExceeded("declared VALUE length exceeds maxValueBytes"))
 	}
@@ -360,28 +404,59 @@ pub fun DecodeTextGet(buf: Slice[U8], limits: MemcachedLimits) -> ?TextGetResult
 		return .Err(MemcachedError.Protocol("expected newline after VALUE payload"))
 	}
 
-	let endLineOpt = try FindBoundedLine(buf, afterData, MAX_TEXT_LINE_BYTES)
-	let endLine = match endLineOpt {
-		.Some(lb) => lb
-		.None => return .Ok(.None)
+	let endLineNext = if buf.Len() - afterData >= 5 && buf[afterData] == b'E' && buf[afterData + 1] == b'N' &&
+			buf[afterData + 2] == b'D' && buf[afterData + 3] == b'\r' && buf[afterData + 4] == b'\n' {
+		afterData + 5
+	} else {
+		let endLineOpt = try FindBoundedLine(buf, afterData, MAX_TEXT_LINE_BYTES)
+		let endLine = match endLineOpt {
+			.Some(lb) => lb
+			.None => return .Ok(.None)
+		}
+		let tail = buf[afterData..endLine.contentEnd]
+		if let .Some(err) = CheckTextErrorLine(tail) {
+			return .Err(err)
+		}
+		if !(tail.Len() == 3 && tail[0] == b'E' && tail[1] == b'N' && tail[2] == b'D') {
+			return .Err(MemcachedError.Protocol("expected END terminator after VALUE payload"))
+		}
+		endLine.nextPos
 	}
-	let tail = buf[afterData..endLine.contentEnd]
-	if let .Some(err) = CheckTextErrorLine(tail) {
-		return .Err(err)
-	}
-	if !BytesEqual(tail, b"END") {
-		return .Err(MemcachedError.Protocol("expected END terminator after VALUE payload"))
-	}
-
-	let valueBuf = List[U8].WithCapacity(valueLen)
-	valueBuf.AppendSlice(buf[dataStart..dataEnd])
-	let item = MemcachedItem{
-		key: String.FromBytes(keySlice)
-		value: valueBuf
+	.Ok(.Some(TextGetSpan{
+		found: true
+		keyStart: keyStart
+		keyLen: keyEnd - keyStart
+		valueStart: dataStart
+		valueLen: valueLen
 		flags: flagsU64 as U32
 		cas: cas
+		consumed: endLineNext
+	}))
+}
+
+/// Decodes a single-key text-protocol `get`/`gets` reply.
+/// Enforces `limits.maxValueBytes` BEFORE allocating the value buffer.
+/// Returns `.Ok(.None)` when more bytes are needed from the transport.
+pub fun DecodeTextGet(buf: Slice[U8], limits: MemcachedLimits) -> ?TextGetResult ! MemcachedError {
+	let spanOpt = try DecodeTextGetSpan(buf, limits)
+	let sp = match spanOpt {
+		.Some(v) => v
+		.None => return .Ok(.None)
 	}
-	.Ok(.Some(TextGetResult{ item: .Some(item); consumed: endLine.nextPos }))
+	if !sp.found {
+		return .Ok(.Some(TextGetResult{ item: .None; consumed: sp.consumed }))
+	}
+	let valueBuf = List[U8].WithCapacity(sp.valueLen)
+	if sp.valueLen > 0 {
+		valueBuf.AppendSlice(buf[sp.valueStart..sp.valueStart + sp.valueLen])
+	}
+	let item = MemcachedItem{
+		key: String.FromBytes(buf[sp.keyStart..sp.keyStart + sp.keyLen])
+		value: valueBuf
+		flags: sp.flags
+		cas: sp.cas
+	}
+	.Ok(.Some(TextGetResult{ item: .Some(item); consumed: sp.consumed }))
 }
 
 /// Decodes a text-protocol storage reply (`STORED`/`NOT_STORED`/`EXISTS`/`NOT_FOUND`).

@@ -1,6 +1,5 @@
 //! Core types, structured errors, strict key validation, and wire helpers for Memcached.
 
-import core.bits
 import core.mem
 
 pub const MAX_KEY_BYTES: I64 = 250
@@ -176,12 +175,14 @@ pub fun ValidateValueLen(valLen: I64, limits: MemcachedLimits) -> Unit ! Memcach
 }
 
 /// Appends an unsigned 16-bit integer in big-endian byte order.
+@Inline
 pub fun AppendU16BE(dst: List[U8], v: U16) {
 	dst.Push(((v >> 8u16) & 0xffu16) as U8)
 	dst.Push((v & 0xffu16) as U8)
 }
 
 /// Appends an unsigned 32-bit integer in big-endian byte order.
+@Inline
 pub fun AppendU32BE(dst: List[U8], v: U32) {
 	dst.Push(((v >> 24u32) & 0xffu32) as U8)
 	dst.Push(((v >> 16u32) & 0xffu32) as U8)
@@ -190,6 +191,7 @@ pub fun AppendU32BE(dst: List[U8], v: U32) {
 }
 
 /// Appends an unsigned 64-bit integer in big-endian byte order.
+@Inline
 pub fun AppendU64BE(dst: List[U8], v: U64) {
 	dst.Push(((v >> 56u64) & 0xffu64) as U8)
 	dst.Push(((v >> 48u64) & 0xffu64) as U8)
@@ -202,60 +204,48 @@ pub fun AppendU64BE(dst: List[U8], v: U64) {
 }
 
 /// Reads an unsigned 16-bit integer in big-endian byte order at `off`.
+@Inline
 @NoGC
 pub fun ReadU16BE(src: Slice[U8], off: I64) -> U16 {
-	if off >= 0 && off <= src.Len() && src.Len() - off >= 2 {
-		// SAFETY: subtraction bound guarantees 2 readable bytes at `off`.
-		let raw = fixed (src) {
-			unsafe {
-				let p = src.AsPtr() as *U8
-				mem.ReadUnaligned[U16]((p + off) as *U16)
-			}
-		}
-		return bits.SwapBytes16(raw)
-	}
-	((src[off] as U16) << 8u16) | (src[off + 1] as U16)
+	(((src[off] as U32) << 8u32) | (src[off + 1] as U32)) as U16
 }
 
 /// Reads an unsigned 32-bit integer in big-endian byte order at `off`.
+@Inline
 @NoGC
 pub fun ReadU32BE(src: Slice[U8], off: I64) -> U32 {
-	if off >= 0 && off <= src.Len() && src.Len() - off >= 4 {
-		// SAFETY: subtraction bound guarantees 4 readable bytes at `off`.
-		let raw = fixed (src) {
-			unsafe {
-				let p = src.AsPtr() as *U8
-				mem.ReadUnaligned[U32]((p + off) as *U32)
-			}
-		}
-		return bits.SwapBytes32(raw)
-	}
 	((src[off] as U32) << 24u32) | ((src[off + 1] as U32) << 16u32) |
 		((src[off + 2] as U32) << 8u32) | (src[off + 3] as U32)
 }
 
 /// Reads an unsigned 64-bit integer in big-endian byte order at `off`.
+@Inline
 @NoGC
 pub fun ReadU64BE(src: Slice[U8], off: I64) -> U64 {
-	if off >= 0 && off <= src.Len() && src.Len() - off >= 8 {
-		// SAFETY: subtraction bound guarantees 8 readable bytes at `off`.
-		let raw = fixed (src) {
-			unsafe {
-				let p = src.AsPtr() as *U8
-				mem.ReadUnaligned[U64]((p + off) as *U64)
-			}
-		}
-		return bits.SwapBytes64(raw)
-	}
-	let hi = ReadU32BE(src, off) as U64
-	let lo = ReadU32BE(src, off + 4) as U64
-	(hi << 32u64) | lo
+	let hi = ((src[off] as U64) << 56u64) | ((src[off + 1] as U64) << 48u64) |
+		((src[off + 2] as U64) << 40u64) | ((src[off + 3] as U64) << 32u64)
+	let lo = ((src[off + 4] as U64) << 24u64) | ((src[off + 5] as U64) << 16u64) |
+		((src[off + 6] as U64) << 8u64) | (src[off + 7] as U64)
+	hi | lo
 }
 
 /// Appends an unsigned 64-bit integer formatted as ASCII decimal digits without intermediate String allocation.
+@Inline
 pub fun AppendU64Ascii(dst: List[U8], v: U64) {
-	if v == 0u64 {
-		dst.Push(b'0')
+	if v < 10u64 {
+		dst.Push(v as U8 + b'0')
+		return
+	}
+	if v < 100u64 {
+		dst.Push((v / 10u64) as U8 + b'0')
+		dst.Push((v % 10u64) as U8 + b'0')
+		return
+	}
+	if v < 1000u64 {
+		let q = v / 10u64
+		dst.Push((q / 10u64) as U8 + b'0')
+		dst.Push((q % 10u64) as U8 + b'0')
+		dst.Push((v % 10u64) as U8 + b'0')
 		return
 	}
 	var tmp = Array[U8, 20].Zero()
@@ -312,6 +302,7 @@ pub fun ParseNonNegI64AsciiStrict(src: Slice[U8]) -> ?I64 {
 }
 
 /// Returns true if two byte slices are equal.
+@Inline
 @NoGC
 pub fun BytesEqual(a: Slice[U8], b: Slice[U8]) -> Bool {
 	let n = a.Len()
@@ -319,6 +310,16 @@ pub fun BytesEqual(a: Slice[U8], b: Slice[U8]) -> Bool {
 		return false
 	}
 	if n == 0 {
+		return true
+	}
+	if n <= 16 {
+		var i: I64 = 0
+		for i < n {
+			if a[i] != b[i] {
+				return false
+			}
+			i += 1
+		}
 		return true
 	}
 	// SAFETY: both slices have exact length `n > 0` and are pinned for the comparison.

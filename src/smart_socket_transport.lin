@@ -119,17 +119,26 @@ fun DecodeBinaryFromReadBuffer(
 	let valueLen = totalLen - valStart
 
 	let avail = buf.ReadableSlice()
-	let extras = List[U8].WithCapacity(extrasLen)
-	if extrasLen > 0 {
-		extras.AppendSlice(avail[extrasStart..keyStart])
+	let extras: List[U8] = if extrasLen > 0 {
+		let e = List[U8].WithCapacity(extrasLen)
+		e.AppendSlice(avail[extrasStart..keyStart])
+		e
+	} else {
+		[]
 	}
-	let key = List[U8].WithCapacity(keyLen)
-	if keyLen > 0 {
-		key.AppendSlice(avail[keyStart..valStart])
+	let key: List[U8] = if keyLen > 0 {
+		let k = List[U8].WithCapacity(keyLen)
+		k.AppendSlice(avail[keyStart..valStart])
+		k
+	} else {
+		[]
 	}
-	let value = List[U8].WithCapacity(valueLen)
-	if valueLen > 0 {
-		value.AppendSlice(avail[valStart..totalLen])
+	let value: List[U8] = if valueLen > 0 {
+		let v = List[U8].WithCapacity(valueLen)
+		v.AppendSlice(avail[valStart..totalLen])
+		v
+	} else {
+		[]
 	}
 	buf.Consume(totalLen)
 	.Ok(.Some(BinaryFrame{

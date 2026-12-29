@@ -37,6 +37,29 @@ pub struct BinaryHeader {
 	pub cas: U64 = 0u64
 }
 
+/// Zero-copy span descriptor for a decoded Memcached binary frame inside `buf`.
+pub struct BinaryFrameSpan {
+	pub header: BinaryHeader
+	pub extrasStart: I64
+	pub extrasLen: I64
+	pub keyStart: I64
+	pub keyLen: I64
+	pub valueStart: I64
+	pub valueLen: I64
+	pub consumed: I64
+}
+
+/// Zero-copy span descriptor for a decoded binary `GET` response inside `buf`.
+pub struct BinaryGetSpan {
+	pub keyStart: I64
+	pub keyLen: I64
+	pub valueStart: I64
+	pub valueLen: I64
+	pub flags: U32
+	pub cas: U64
+	pub consumed: I64
+}
+
 pub struct BinaryFrame {
 	pub header: BinaryHeader
 	pub extras: List[U8]
@@ -56,17 +79,36 @@ pub struct BinaryCounterResult {
 	pub consumed: I64
 }
 
-/// Appends a 24-byte Memcached binary protocol header in network byte order.
+/// Appends a 24-byte Memcached binary protocol header in network byte order in a single copy.
+@Inline
 pub fun EncodeBinaryHeaderInto(dst: List[U8], hdr: BinaryHeader) {
-	dst.Push(hdr.magic)
-	dst.Push(hdr.opcode)
-	AppendU16BE(dst, hdr.keyLen)
-	dst.Push(hdr.extrasLen)
-	dst.Push(hdr.dataType)
-	AppendU16BE(dst, hdr.vbucketOrStatus)
-	AppendU32BE(dst, hdr.bodyLen)
-	AppendU32BE(dst, hdr.opaque)
-	AppendU64BE(dst, hdr.cas)
+	let raw: Array[U8, 24] = [
+		hdr.magic,
+		hdr.opcode,
+		((hdr.keyLen >> 8u16) & 0xffu16) as U8,
+		(hdr.keyLen & 0xffu16) as U8,
+		hdr.extrasLen,
+		hdr.dataType,
+		((hdr.vbucketOrStatus >> 8u16) & 0xffu16) as U8,
+		(hdr.vbucketOrStatus & 0xffu16) as U8,
+		((hdr.bodyLen >> 24u32) & 0xffu32) as U8,
+		((hdr.bodyLen >> 16u32) & 0xffu32) as U8,
+		((hdr.bodyLen >> 8u32) & 0xffu32) as U8,
+		(hdr.bodyLen & 0xffu32) as U8,
+		((hdr.opaque >> 24u32) & 0xffu32) as U8,
+		((hdr.opaque >> 16u32) & 0xffu32) as U8,
+		((hdr.opaque >> 8u32) & 0xffu32) as U8,
+		(hdr.opaque & 0xffu32) as U8,
+		((hdr.cas >> 56u64) & 0xffu64) as U8,
+		((hdr.cas >> 48u64) & 0xffu64) as U8,
+		((hdr.cas >> 40u64) & 0xffu64) as U8,
+		((hdr.cas >> 32u64) & 0xffu64) as U8,
+		((hdr.cas >> 24u64) & 0xffu64) as U8,
+		((hdr.cas >> 16u64) & 0xffu64) as U8,
+		((hdr.cas >> 8u64) & 0xffu64) as U8,
+		(hdr.cas & 0xffu64) as U8,
+	]
+	dst.AppendSlice(raw.AsSlice())
 }
 
 /// Encodes a complete binary protocol frame into `dst`.
@@ -138,26 +180,52 @@ pub fun EncodeBinaryStoreInto(
 	try ValidateKey(key)
 	try ValidateTtlSec(ttlSec)
 	try ValidateValueLen(val.Len(), limits)
-	let bodyLenI64 = 8 + key.Len() + val.Len()
+	let keyLen = key.Len()
+	let valLen = val.Len()
+	let bodyLenI64 = 8 + keyLen + valLen
 	if bodyLenI64 > 4294967295 {
 		return .Err(MemcachedError.LimitExceeded("binary body length exceeds U32 max"))
 	}
-	let hdr = BinaryHeader{
-		magic: BIN_MAGIC_REQ
-		opcode: opcode
-		keyLen: key.Len() as U16
-		extrasLen: 8u8
-		dataType: 0u8
-		vbucketOrStatus: 0u16
-		bodyLen: bodyLenI64 as U32
-		opaque: opaque
-		cas: cas
-	}
-	EncodeBinaryHeaderInto(dst, hdr)
-	AppendU32BE(dst, flags)
-	AppendU32BE(dst, ttlSec as U32)
+	let bodyLen = bodyLenI64 as U32
+	let ttlU32 = ttlSec as U32
+	let hdrAndExtras: Array[U8, 32] = [
+		BIN_MAGIC_REQ,
+		opcode,
+		((keyLen >> 8) & 0xff) as U8,
+		(keyLen & 0xff) as U8,
+		8u8,
+		0u8,
+		0u8,
+		0u8,
+		((bodyLen >> 24u32) & 0xffu32) as U8,
+		((bodyLen >> 16u32) & 0xffu32) as U8,
+		((bodyLen >> 8u32) & 0xffu32) as U8,
+		(bodyLen & 0xffu32) as U8,
+		((opaque >> 24u32) & 0xffu32) as U8,
+		((opaque >> 16u32) & 0xffu32) as U8,
+		((opaque >> 8u32) & 0xffu32) as U8,
+		(opaque & 0xffu32) as U8,
+		((cas >> 56u64) & 0xffu64) as U8,
+		((cas >> 48u64) & 0xffu64) as U8,
+		((cas >> 40u64) & 0xffu64) as U8,
+		((cas >> 32u64) & 0xffu64) as U8,
+		((cas >> 24u64) & 0xffu64) as U8,
+		((cas >> 16u64) & 0xffu64) as U8,
+		((cas >> 8u64) & 0xffu64) as U8,
+		(cas & 0xffu64) as U8,
+		((flags >> 24u32) & 0xffu32) as U8,
+		((flags >> 16u32) & 0xffu32) as U8,
+		((flags >> 8u32) & 0xffu32) as U8,
+		(flags & 0xffu32) as U8,
+		((ttlU32 >> 24u32) & 0xffu32) as U8,
+		((ttlU32 >> 16u32) & 0xffu32) as U8,
+		((ttlU32 >> 8u32) & 0xffu32) as U8,
+		(ttlU32 & 0xffu32) as U8,
+	]
+	dst.Reserve(32 + keyLen + valLen)
+	dst.AppendSlice(hdrAndExtras.AsSlice())
 	dst.AppendSlice(key.Bytes())
-	if val.Len() > 0 {
+	if valLen > 0 {
 		dst.AppendSlice(val)
 	}
 	.Ok(.())
@@ -376,6 +444,66 @@ fun DecodeBinaryFrameSlices(
 		keyStart: keyStart
 		valStart: valStart
 		totalLen: totalLen
+	}))
+}
+
+/// Zero-allocation binary frame parser enforcing `limits.maxValueBytes` BEFORE waiting or allocating.
+pub fun DecodeBinaryFrameSpan(
+	buf: Slice[U8],
+	expectMagic: U8,
+	limits: MemcachedLimits,
+) -> ?BinaryFrameSpan ! MemcachedError {
+	let fsOpt = try DecodeBinaryFrameSlices(buf, expectMagic, limits)
+	let fs = match fsOpt {
+		.Some(s) => s
+		.None => return .Ok(.None)
+	}
+	.Ok(.Some(BinaryFrameSpan{
+		header: fs.header
+		extrasStart: fs.extrasStart
+		extrasLen: fs.keyStart - fs.extrasStart
+		keyStart: fs.keyStart
+		keyLen: fs.valStart - fs.keyStart
+		valueStart: fs.valStart
+		valueLen: fs.totalLen - fs.valStart
+		consumed: fs.totalLen
+	}))
+}
+
+/// Zero-allocation binary `GET` response decoder enforcing opcode, opaque, status, 4-byte flags extra,
+/// and `limits.maxValueBytes` without copying key or value bytes.
+pub fun DecodeBinaryGetResponseSpan(
+	buf: Slice[U8],
+	expectOpaque: U32,
+	limits: MemcachedLimits,
+) -> ?BinaryGetSpan ! MemcachedError {
+	let fsOpt = try DecodeBinaryFrameSlices(buf, BIN_MAGIC_RES, limits)
+	let fs = match fsOpt {
+		.Some(f) => f
+		.None => return .Ok(.None)
+	}
+	if fs.header.opcode != BIN_OP_GET {
+		return .Err(MemcachedError.Protocol("unexpected binary opcode in GET response"))
+	}
+	if fs.header.opaque != expectOpaque {
+		return .Err(MemcachedError.Protocol("mismatched binary opaque in GET response"))
+	}
+	if fs.header.vbucketOrStatus != BIN_STATUS_OK {
+		let msg = String.FromBytes(buf[fs.valStart..fs.totalLen])
+		return .Err(BinaryStatusToError(fs.header.vbucketOrStatus, msg))
+	}
+	if fs.keyStart - fs.extrasStart != 4 {
+		return .Err(MemcachedError.Protocol("binary GET response must carry 4-byte flags extra"))
+	}
+	let flags = ReadU32BE(buf, fs.extrasStart)
+	.Ok(.Some(BinaryGetSpan{
+		keyStart: fs.keyStart
+		keyLen: fs.valStart - fs.keyStart
+		valueStart: fs.valStart
+		valueLen: fs.totalLen - fs.valStart
+		flags: flags
+		cas: fs.header.cas
+		consumed: fs.totalLen
 	}))
 }
 

@@ -176,3 +176,73 @@ fun BenchDecodeBinaryGet(b: ^testing.Bench) {
 	}
 	b.Keep(*sink)
 }
+
+@Bench
+fun BenchDecodeTextValueSpan(b: ^testing.Bench) {
+	let keys = BenchSampleKeys()
+	let vals = BenchSampleValues()
+	let limits = MemcachedLimits.Default()
+	let frames: List[List[U8]] = []
+	var s: I64 = 0
+	for s < 4 {
+		let f = List[U8].WithCapacity(320)
+		f.AppendSlice(b"VALUE ")
+		f.AppendSlice(keys[s].Bytes())
+		f.AppendSlice(b" 42 256 987654\r\n")
+		f.AppendSlice(vals[s].AsSlice())
+		f.AppendSlice(b"\r\nEND\r\n")
+		frames.Push(f)
+		s += 1
+	}
+	let tick = box 0
+	let sink = box 0
+	b.SetBytes(256)
+	b.Iter { =>
+		let idx = *tick % 4
+		*tick = *tick + 1
+		match DecodeTextGetSpan(frames[idx].AsSlice(), limits) {
+			.Ok(.Some(sp)) => *sink = *sink + sp.valueLen + sp.flags as I64
+			_ => *sink = *sink - 1
+		}
+	}
+	b.Keep(*sink)
+}
+
+@Bench
+fun BenchDecodeBinaryGetSpan(b: ^testing.Bench) {
+	let keys = BenchSampleKeys()
+	let vals = BenchSampleValues()
+	let limits = MemcachedLimits.Default()
+	let frames: List[List[U8]] = []
+	var s: I64 = 0
+	for s < 4 {
+		let f = List[U8].WithCapacity(320)
+		let extras: List[U8] = []
+		AppendU32BE(extras, 42u32)
+		_ = EncodeBinaryFrameInto(
+			f,
+			BIN_MAGIC_RES,
+			BIN_OP_GET,
+			BIN_STATUS_OK,
+			extras.AsSlice(),
+			keys[s].Bytes(),
+			vals[s].AsSlice(),
+			(s + 1) as U32,
+			987654u64,
+		)
+		frames.Push(f)
+		s += 1
+	}
+	let tick = box 0
+	let sink = box 0
+	b.SetBytes(256)
+	b.Iter { =>
+		let idx = *tick % 4
+		*tick = *tick + 1
+		match DecodeBinaryGetResponseSpan(frames[idx].AsSlice(), (idx + 1) as U32, limits) {
+			.Ok(.Some(sp)) => *sink = *sink + sp.valueLen + sp.flags as I64
+			_ => *sink = *sink - 1
+		}
+	}
+	b.Keep(*sink)
+}
