@@ -1,0 +1,523 @@
+//! Pure Sans-IO consistent-hash ring, multi-get codecs (ASCII & binary),
+//! and binary SASL PLAIN authentication frames (`0x20` / `0x21`) for Memcached.
+
+pub const BIN_OP_GETQ: U8 = 0x09u8
+pub const BIN_OP_NOOP: U8 = 0x0au8
+pub const BIN_OP_SASL_LIST_MECHS: U8 = 0x20u8
+pub const BIN_OP_SASL_AUTH: U8 = 0x21u8
+pub const BIN_STATUS_AUTH_ERROR: U16 = 0x0020u16
+pub const BIN_STATUS_AUTH_CONTINUE: U16 = 0x0021u16
+
+/// Default maximum keys accepted in a single multi-get batch.
+pub const MAX_MULTI_GET_KEYS: I64 = 4096
+/// Default maximum virtual nodes allowed per physical Memcached server.
+pub const MAX_VIRTUAL_NODES: I64 = 4096
+
+struct RingEntry {
+	hash: U64
+	node: String
+}
+
+/// Deterministic virtual-node consistent-hash ring (FNV-1a 64-bit) for sharding
+/// keys across multiple Memcached nodes.
+pub struct ConsistentHashRing {
+	virtualNodes: I64
+	nodes: List[String]
+	entries: List[RingEntry]
+}
+
+@NoGC
+fun Fnv1a64Update(hIn: U64, data: Slice[U8]) -> U64 {
+	var h = hIn
+	let prime: U64 = 1099511628211u64
+	var i: I64 = 0
+	for i < data.Len() {
+		h = h ^ (data[i] as U64)
+		h = h * prime
+		i += 1
+	}
+	h
+}
+
+@NoGC
+fun RingHashKey(data: Slice[U8]) -> U64 {
+	Fnv1a64Update(14695981039346656037u64, data)
+}
+
+fun RingHashVnode(node: String, replica: I64) -> U64 {
+	var h: U64 = 14695981039346656037u64
+	h = Fnv1a64Update(h, node.Bytes())
+	let sep = b"#"
+	h = Fnv1a64Update(h, sep)
+	let numBuf = List[U8].WithCapacity(20)
+	AppendU64Ascii(numBuf, replica as U64)
+	Fnv1a64Update(h, numBuf.AsSlice())
+}
+
+fun SortRingEntries(entries: List[RingEntry]) {
+	let n = entries.Len()
+	var i: I64 = 1
+	for i < n {
+		let cur = entries[i]
+		var j = i - 1
+		for j >= 0 && entries[j].hash > cur.hash {
+			entries.Set(j + 1, entries[j])
+			j -= 1
+		}
+		entries.Set(j + 1, cur)
+		i += 1
+	}
+}
+
+def ConsistentHashRing {
+	/// Creates an empty consistent-hash ring with `virtualNodes` replicas per server.
+	pub fun New(virtualNodes: I64) -> ConsistentHashRing ! MemcachedError {
+		if virtualNodes < 1 || virtualNodes > MAX_VIRTUAL_NODES {
+			return .Err(MemcachedError.Protocol("virtualNodes must be in 1..4096"))
+		}
+		.Ok(ConsistentHashRing{ virtualNodes: virtualNodes; nodes: []; entries: [] })
+	}
+
+	/// Adds a physical node address (e.g. `"10.0.0.1:11211"`) to the ring.
+	pub fun AddNode(var self, node: String) -> Unit ! MemcachedError {
+		try ValidateKey(node)
+		for existing in self.nodes {
+			if existing == node {
+				return .Err(MemcachedError.Exists("node already present in hash ring: " + node))
+			}
+		}
+		self.nodes.Push(node)
+		var r: I64 = 0
+		for r < self.virtualNodes {
+			self.entries.Push(RingEntry{ hash: RingHashVnode(node, r); node: node })
+			r += 1
+		}
+		SortRingEntries(self.entries)
+		.Ok(.())
+	}
+
+	/// Removes a physical node from the ring. Returns `true` if removed.
+	pub fun RemoveNode(var self, node: String) -> Bool {
+		var found = false
+		let nextNodes: List[String] = []
+		for existing in self.nodes {
+			if existing == node {
+				found = true
+			} else {
+				nextNodes.Push(existing)
+			}
+		}
+		if !found {
+			return false
+		}
+		let nextEntries = List[RingEntry].WithCapacity(self.entries.Len())
+		for e in self.entries {
+			if e.node != node {
+				nextEntries.Push(e)
+			}
+		}
+		self.nodes = nextNodes
+		self.entries = nextEntries
+		true
+	}
+
+	/// Number of physical nodes currently in the ring.
+	@NoGC
+	pub fun NodeCount(self) -> I64 {
+		self.nodes.Len()
+	}
+
+	/// Number of virtual node slots currently in the ring.
+	@NoGC
+	pub fun VirtualNodeCount(self) -> I64 {
+		self.entries.Len()
+	}
+
+	/// Picks the responsible node for `key` using binary search with wrap-around.
+	pub fun PickNode(self, key: String) -> ?String {
+		let n = self.entries.Len()
+		if n == 0 {
+			return .None
+		}
+		let h = RingHashKey(key.Bytes())
+		var lo: I64 = 0
+		var hi = n
+		for lo < hi {
+			let mid = lo + (hi - lo) / 2
+			if self.entries[mid].hash < h {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		let idx = if lo < n { lo } else { 0 }
+		.Some(self.entries[idx].node)
+	}
+
+	/// Groups validated keys by their target node for sharded `GetMulti` batching.
+	pub fun GroupKeysByNode(self, keys: List[String]) -> Map[String, List[String]] ! MemcachedError {
+		if keys.Len() > MAX_MULTI_GET_KEYS {
+			return .Err(MemcachedError.LimitExceeded("multi-get key count exceeds 4096"))
+		}
+		let out: Map[String, List[String]] = [:]
+		for k in keys {
+			try ValidateKey(k)
+			let node = match self.PickNode(k) {
+				.Some(n) => n
+				.None => return .Err(MemcachedError.Protocol("consistent hash ring has no nodes"))
+			}
+			match out.Get(node) {
+				.Some(list) => list.Push(k)
+				.None => out.Set(node, [k])
+			}
+		}
+		.Ok(out)
+	}
+}
+
+/// Encodes a binary `SASL List Mechs` (`0x20`) request frame.
+pub fun EncodeBinarySaslListMechs(opaque: U32) -> List[U8] {
+	let dst = List[U8].WithCapacity(BIN_HEADER_LEN)
+	EncodeBinaryHeaderInto(dst, BinaryHeader{
+		magic: BIN_MAGIC_REQ
+		opcode: BIN_OP_SASL_LIST_MECHS
+		keyLen: 0u16
+		extrasLen: 0u8
+		dataType: 0u8
+		vbucketOrStatus: 0u16
+		bodyLen: 0u32
+		opaque: opaque
+		cas: 0u64
+	})
+	dst
+}
+
+/// Decodes a binary `SASL List Mechs` (`0x20`) response into mechanism names.
+pub fun DecodeBinarySaslListMechsResponse(
+	buf: Slice[U8],
+	expectOpaque: U32,
+	limits: MemcachedLimits,
+) -> ?List[String] ! MemcachedError {
+	let fsOpt = try DecodeBinaryFrameSlices(buf, BIN_MAGIC_RES, limits)
+	let fs = match fsOpt {
+		.Some(f) => f
+		.None => return .Ok(.None)
+	}
+	if fs.header.opcode != BIN_OP_SASL_LIST_MECHS {
+		return .Err(MemcachedError.Protocol("unexpected binary opcode in SASL_LIST_MECHS response"))
+	}
+	if fs.header.opaque != expectOpaque {
+		return .Err(MemcachedError.Protocol("mismatched binary opaque in SASL_LIST_MECHS response"))
+	}
+	if fs.header.vbucketOrStatus != BIN_STATUS_OK {
+		let msg = String.FromBytes(buf[fs.valStart..fs.totalLen])
+		return .Err(BinaryStatusToError(fs.header.vbucketOrStatus, msg))
+	}
+	let raw = buf[fs.valStart..fs.totalLen]
+	let mechs: List[String] = []
+	var start: I64 = 0
+	var i: I64 = 0
+	for i <= raw.Len() {
+		if i == raw.Len() || raw[i] == b' ' {
+			if i > start {
+				mechs.Push(String.FromBytes(raw[start..i]))
+			}
+			start = i + 1
+		}
+		i += 1
+	}
+	.Ok(.Some(mechs))
+}
+
+/// Encodes a binary `SASL Auth` (`0x21`) PLAIN frame (`key="PLAIN"`, `value="\0user\0pass"`).
+pub fun EncodeBinarySaslPlainAuth(username: String, password: String, opaque: U32) -> List[U8] ! MemcachedError {
+	if username.Len() == 0 {
+		return .Err(MemcachedError.Protocol("SASL username must not be empty"))
+	}
+	let ub = username.Bytes()
+	let pb = password.Bytes()
+	for b in ub {
+		if b == 0u8 {
+			return .Err(MemcachedError.Protocol("SASL username must not contain NUL byte"))
+		}
+	}
+	for b in pb {
+		if b == 0u8 {
+			return .Err(MemcachedError.Protocol("SASL password must not contain NUL byte"))
+		}
+	}
+	let mech = b"PLAIN"
+	let valLen = 2 + ub.Len() + pb.Len()
+	let bodyLen = mech.Len() + valLen
+	if bodyLen > 4294967295 {
+		return .Err(MemcachedError.LimitExceeded("SASL auth frame exceeds U32 max"))
+	}
+	let dst = List[U8].WithCapacity(BIN_HEADER_LEN + bodyLen)
+	EncodeBinaryHeaderInto(dst, BinaryHeader{
+		magic: BIN_MAGIC_REQ
+		opcode: BIN_OP_SASL_AUTH
+		keyLen: mech.Len() as U16
+		extrasLen: 0u8
+		dataType: 0u8
+		vbucketOrStatus: 0u16
+		bodyLen: bodyLen as U32
+		opaque: opaque
+		cas: 0u64
+	})
+	dst.AppendSlice(mech)
+	dst.Push(0u8)
+	dst.AppendSlice(ub)
+	dst.Push(0u8)
+	dst.AppendSlice(pb)
+	.Ok(dst)
+}
+
+/// Decodes a binary `SASL Auth` (`0x21`) response, mapping `0x0020` to an auth protocol error.
+pub fun DecodeBinarySaslAuthResponse(
+	buf: Slice[U8],
+	expectOpaque: U32,
+	limits: MemcachedLimits,
+) -> ?I64 ! MemcachedError {
+	let fsOpt = try DecodeBinaryFrameSlices(buf, BIN_MAGIC_RES, limits)
+	let fs = match fsOpt {
+		.Some(f) => f
+		.None => return .Ok(.None)
+	}
+	if fs.header.opcode != BIN_OP_SASL_AUTH {
+		return .Err(MemcachedError.Protocol("unexpected binary opcode in SASL_AUTH response"))
+	}
+	if fs.header.opaque != expectOpaque {
+		return .Err(MemcachedError.Protocol("mismatched binary opaque in SASL_AUTH response"))
+	}
+	if fs.header.vbucketOrStatus == BIN_STATUS_AUTH_ERROR {
+		return .Err(MemcachedError.Protocol("SASL authentication failed"))
+	}
+	if fs.header.vbucketOrStatus != BIN_STATUS_OK {
+		let msg = String.FromBytes(buf[fs.valStart..fs.totalLen])
+		return .Err(BinaryStatusToError(fs.header.vbucketOrStatus, msg))
+	}
+	.Ok(.Some(fs.totalLen))
+}
+
+/// Result of decoding an ASCII text multi-get response (`VALUE ... END`).
+pub struct TextMultiGetResult {
+	pub items: List[MemcachedItem]
+	pub consumed: I64
+}
+
+/// Result of decoding a pipelined binary `GETQ` + `NOOP` multi-get response.
+pub struct BinaryMultiGetResult {
+	pub items: List[MemcachedItem]
+	pub consumed: I64
+}
+
+/// Encodes a text-protocol multi-key `get k1 k2 ...\r\n` command.
+pub fun EncodeTextGetMulti(keys: List[String]) -> List[U8] ! MemcachedError {
+	if keys.Len() == 0 {
+		return .Ok([])
+	}
+	if keys.Len() > MAX_MULTI_GET_KEYS {
+		return .Err(MemcachedError.LimitExceeded("multi-get key count exceeds 4096"))
+	}
+	var cap: I64 = 5
+	for k in keys {
+		try ValidateKey(k)
+		cap += k.Len() + 1
+	}
+	let dst = List[U8].WithCapacity(cap)
+	dst.AppendSlice(b"get")
+	for k in keys {
+		dst.Push(b' ')
+		dst.AppendSlice(k.Bytes())
+	}
+	dst.AppendSlice(b"\r\n")
+	.Ok(dst)
+}
+
+/// Decodes zero or more `VALUE` entries terminated by `END\r\n` for ASCII multi-get.
+/// Pre-validates each declared length against `limits.maxValueBytes` and total batch bounds.
+pub fun DecodeTextGetMulti(buf: Slice[U8], limits: MemcachedLimits) -> ?TextMultiGetResult ! MemcachedError {
+	try limits.Validate()
+	let items: List[MemcachedItem] = []
+	var pos: I64 = 0
+	var totalValBytes: I64 = 0
+	let maxBatchBytes = if limits.maxValueBytes > 9223372036854775807 / 64 {
+		9223372036854775807
+	} else {
+		limits.maxValueBytes * 64
+	}
+	for true {
+		let lineOpt = try FindBoundedLine(buf, pos, MAX_TEXT_LINE_BYTES)
+		let lb = match lineOpt {
+			.Some(v) => v
+			.None => return .Ok(.None)
+		}
+		let line = buf[pos..lb.contentEnd]
+		if let .Some(err) = CheckTextErrorLine(line) {
+			return .Err(err)
+		}
+		if BytesEqual(line, b"END") {
+			return .Ok(.Some(TextMultiGetResult{ items: items; consumed: lb.nextPos }))
+		}
+		let sp = try SplitValueHeaderStrict(line)
+		if (sp.count != 4 && sp.count != 5) || !BytesEqual(line[sp.parts[0].start..sp.parts[0].end], b"VALUE") {
+			return .Err(MemcachedError.Protocol("malformed VALUE header in multi-get reply"))
+		}
+		let keySlice = line[sp.parts[1].start..sp.parts[1].end]
+		if !ValidateKeyBytes(keySlice) {
+			return .Err(MemcachedError.Protocol("invalid key in multi-get VALUE reply"))
+		}
+		let flagsU64 = match ParseU64AsciiStrict(line[sp.parts[2].start..sp.parts[2].end]) {
+			.Some(v) => v
+			.None => return .Err(MemcachedError.Protocol("invalid flags in multi-get VALUE reply"))
+		}
+		if flagsU64 > 4294967295u64 {
+			return .Err(MemcachedError.Protocol("flags overflow in multi-get VALUE reply"))
+		}
+		let valueLen = match ParseNonNegI64AsciiStrict(line[sp.parts[3].start..sp.parts[3].end]) {
+			.Some(v) => v
+			.None => return .Err(MemcachedError.Protocol("invalid byte length in multi-get VALUE reply"))
+		}
+		if valueLen > limits.maxValueBytes {
+			return .Err(MemcachedError.LimitExceeded("declared VALUE length exceeds maxValueBytes"))
+		}
+		if valueLen > maxBatchBytes - totalValBytes {
+			return .Err(MemcachedError.LimitExceeded("multi-get aggregate value bytes exceed batch limit"))
+		}
+		var cas: U64 = 0u64
+		if sp.count == 5 {
+			cas = match ParseU64AsciiStrict(line[sp.parts[4].start..sp.parts[4].end]) {
+				.Some(v) => v
+				.None => return .Err(MemcachedError.Protocol("invalid CAS token in multi-get reply"))
+			}
+		}
+		let dataStart = lb.nextPos
+		if buf.Len() - dataStart <= valueLen {
+			return .Ok(.None)
+		}
+		let dataEnd = dataStart + valueLen
+		var afterData = dataEnd
+		if buf[dataEnd] == b'\r' {
+			if buf.Len() <= dataEnd + 1 {
+				return .Ok(.None)
+			}
+			if buf[dataEnd + 1] != b'\n' {
+				return .Err(MemcachedError.Protocol("expected CRLF after multi-get VALUE payload"))
+			}
+			afterData = dataEnd + 2
+		} else if buf[dataEnd] == b'\n' {
+			afterData = dataEnd + 1
+		} else {
+			return .Err(MemcachedError.Protocol("expected newline after multi-get VALUE payload"))
+		}
+		let valBuf = List[U8].WithCapacity(valueLen)
+		if valueLen > 0 {
+			valBuf.AppendSlice(buf[dataStart..dataEnd])
+		}
+		totalValBytes += valueLen
+		items.Push(MemcachedItem{
+			key: String.FromBytes(keySlice)
+			value: valBuf
+			flags: flagsU64 as U32
+			cas: cas
+		})
+		pos = afterData
+	}
+	.Ok(.None)
+}
+
+/// Encodes a pipelined binary multi-get batch using `GETQ` (`0x09`) for each key
+/// followed by a terminating `NOOP` (`0x0A`) with opaque `noopOpaque`.
+pub fun EncodeBinaryGetMulti(keys: List[String], baseOpaque: U32, noopOpaque: U32) -> List[U8] ! MemcachedError {
+	if keys.Len() > MAX_MULTI_GET_KEYS {
+		return .Err(MemcachedError.LimitExceeded("multi-get key count exceeds 4096"))
+	}
+	let dst = List[U8].WithCapacity((keys.Len() + 1) * (BIN_HEADER_LEN + 16))
+	var op = baseOpaque
+	for k in keys {
+		try ValidateKey(k)
+		try EncodeBinaryFrameInto(dst, BIN_MAGIC_REQ, BIN_OP_GETQ, 0u16, b"", k.Bytes(), b"", op, 0u64)
+		op = op + 1u32
+	}
+	EncodeBinaryHeaderInto(dst, BinaryHeader{
+		magic: BIN_MAGIC_REQ
+		opcode: BIN_OP_NOOP
+		keyLen: 0u16
+		extrasLen: 0u8
+		dataType: 0u8
+		vbucketOrStatus: 0u16
+		bodyLen: 0u32
+		opaque: noopOpaque
+		cas: 0u64
+	})
+	.Ok(dst)
+}
+
+/// Decodes a pipelined binary `GETQ`/`GET` response sequence terminated by `NOOP` (`noopOpaque`).
+/// Returns items correlated back to `reqKeys` using `opaque - baseOpaque` when the server omits key bytes.
+pub fun DecodeBinaryGetMulti(
+	buf: Slice[U8],
+	reqKeys: List[String],
+	baseOpaque: U32,
+	noopOpaque: U32,
+	limits: MemcachedLimits,
+) -> ?BinaryMultiGetResult ! MemcachedError {
+	try limits.Validate()
+	let items: List[MemcachedItem] = []
+	var pos: I64 = 0
+	for true {
+		let fsOpt = try DecodeBinaryFrameSlices(buf[pos..buf.Len()], BIN_MAGIC_RES, limits)
+		let fs = match fsOpt {
+			.Some(f) => f
+			.None => return .Ok(.None)
+		}
+		let frameBase = pos
+		pos += fs.totalLen
+		if fs.header.opcode == BIN_OP_NOOP {
+			if fs.header.opaque != noopOpaque {
+				return .Err(MemcachedError.Protocol("mismatched opaque in multi-get NOOP terminator"))
+			}
+			if fs.header.vbucketOrStatus != BIN_STATUS_OK {
+				return .Err(BinaryStatusToError(fs.header.vbucketOrStatus, "NOOP failed"))
+			}
+			return .Ok(.Some(BinaryMultiGetResult{ items: items; consumed: pos }))
+		}
+		if fs.header.opcode != BIN_OP_GETQ && fs.header.opcode != BIN_OP_GET {
+			return .Err(MemcachedError.Protocol("unexpected binary opcode in multi-get response"))
+		}
+		if fs.header.vbucketOrStatus == BIN_STATUS_KEY_NOT_FOUND {
+			continue
+		}
+		if fs.header.vbucketOrStatus != BIN_STATUS_OK {
+			let msg = String.FromBytes(buf[frameBase + fs.valStart..frameBase + fs.totalLen])
+			return .Err(BinaryStatusToError(fs.header.vbucketOrStatus, msg))
+		}
+		if fs.keyStart - fs.extrasStart != 4 {
+			return .Err(MemcachedError.Protocol("binary multi-get response must carry 4-byte flags extra"))
+		}
+		let flags = ReadU32BE(buf, frameBase + fs.extrasStart)
+		let keyLen = fs.valStart - fs.keyStart
+		let keyStr = if keyLen > 0 {
+			String.FromBytes(buf[frameBase + fs.keyStart..frameBase + fs.valStart])
+		} else {
+			let idx = (fs.header.opaque - baseOpaque) as I64
+			if idx >= 0 && idx < reqKeys.Len() {
+				reqKeys[idx]
+			} else {
+				return .Err(MemcachedError.Protocol("binary multi-get response missing key and opaque out of range"))
+			}
+		}
+		let valLen = fs.totalLen - fs.valStart
+		let val = List[U8].WithCapacity(valLen)
+		if valLen > 0 {
+			val.AppendSlice(buf[frameBase + fs.valStart..frameBase + fs.totalLen])
+		}
+		items.Push(MemcachedItem{
+			key: keyStr
+			value: val
+			flags: flags
+			cas: fs.header.cas
+		})
+	}
+	.Ok(.None)
+}

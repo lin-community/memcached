@@ -1,0 +1,234 @@
+//! Bounded Memcached connection pool, client SASL PLAIN auth, and sharded `GetMulti`.
+
+@file:When(BuildTarget.HAS_NET)
+
+/// Snapshot metrics for a `MemcachedPool`.
+pub struct PoolStats {
+	pub idle: I64
+	pub inUse: I64
+	pub maxIdle: I64
+	pub maxOpen: I64
+	pub closed: Bool
+}
+
+struct PoolState {
+	idle: List[MemcachedClient]
+	inUse: I64
+	closed: Bool
+}
+
+/// Bounded thread-safe connection pool targeting a single Memcached endpoint.
+pub struct MemcachedPool {
+	addr: String
+	proto: MemcachedProtocol
+	limits: MemcachedLimits
+	maxIdle: I64
+	maxOpen: I64
+	state: ^Mutex[PoolState]
+}
+
+def MemcachedClient {
+	/// Performs binary-protocol SASL PLAIN authentication (`0x21`).
+	pub fun SaslPlainAuth(var self, username: String, password: String) -> Unit ! MemcachedError {
+		if self.closed {
+			return .Err(MemcachedError.Io("client is closed"))
+		}
+		match self.proto {
+			.Text => return .Err(MemcachedError.Protocol("SASL auth requires binary protocol"))
+			.Binary => {}
+		}
+		let op = self.AllocOpaque()
+		let req = try EncodeBinarySaslPlainAuth(username, password, op)
+		try self.WriteAll(req.AsSlice())
+		for true {
+			let resOpt = try DecodeBinarySaslAuthResponse(self.recvBuf.AsSlice(), op, self.limits)
+			if let .Some(consumed) = resOpt {
+				ConsumeBufferPrefix(self.recvBuf, consumed)
+				return .Ok(.())
+			}
+			try self.ReadMore()
+		}
+		.Err(MemcachedError.Protocol("unreachable"))
+	}
+
+	/// Retrieves multiple keys in a single round-trip (`get k1 k2 ...` or pipelined `GETQ`+`NOOP`).
+	pub fun GetMulti(var self, keys: List[String]) -> Map[String, MemcachedItem] ! MemcachedError {
+		if self.closed {
+			return .Err(MemcachedError.Io("client is closed"))
+		}
+		let out: Map[String, MemcachedItem] = [:]
+		if keys.Len() == 0 {
+			return .Ok(out)
+		}
+		match self.proto {
+			.Text => {
+				let req = try EncodeTextGetMulti(keys)
+				try self.WriteAll(req.AsSlice())
+				for true {
+					let resOpt = try DecodeTextGetMulti(self.recvBuf.AsSlice(), self.limits)
+					if let .Some(res) = resOpt {
+						ConsumeBufferPrefix(self.recvBuf, res.consumed)
+						for it in res.items {
+							out.Set(it.key, it)
+						}
+						return .Ok(out)
+					}
+					try self.ReadMore()
+				}
+				.Err(MemcachedError.Protocol("unreachable"))
+			}
+			.Binary => {
+				let baseOp = self.AllocOpaque()
+				let noopOp = baseOp + keys.Len() as U32 + 1u32
+				self.nextOpaque = noopOp + 1u32
+				if self.nextOpaque == 0u32 {
+					self.nextOpaque = 1u32
+				}
+				let req = try EncodeBinaryGetMulti(keys, baseOp, noopOp)
+				try self.WriteAll(req.AsSlice())
+				for true {
+					let resOpt = try DecodeBinaryGetMulti(self.recvBuf.AsSlice(), keys, baseOp, noopOp, self.limits)
+					if let .Some(res) = resOpt {
+						ConsumeBufferPrefix(self.recvBuf, res.consumed)
+						for it in res.items {
+							out.Set(it.key, it)
+						}
+						return .Ok(out)
+					}
+					try self.ReadMore()
+				}
+				.Err(MemcachedError.Protocol("unreachable"))
+			}
+		}
+	}
+}
+
+def MemcachedPool {
+	/// Creates a bounded connection pool (`1 <= maxIdle <= maxOpen`).
+	pub fun New(
+		addr: String,
+		proto: MemcachedProtocol,
+		limits: MemcachedLimits,
+		maxIdle: I64,
+		maxOpen: I64,
+	) -> MemcachedPool ! MemcachedError {
+		try limits.Validate()
+		_ = try ParseHostPort(addr)
+		if maxOpen < 1 {
+			return .Err(MemcachedError.Protocol("maxOpen must be >= 1"))
+		}
+		if maxIdle < 0 || maxIdle > maxOpen {
+			return .Err(MemcachedError.Protocol("maxIdle must be in 0..maxOpen"))
+		}
+		.Ok(MemcachedPool{
+			addr: addr
+			proto: proto
+			limits: limits
+			maxIdle: maxIdle
+			maxOpen: maxOpen
+			state: box Mutex[PoolState].New(PoolState{ idle: []; inUse: 0; closed: false })
+		})
+	}
+
+	/// Acquires an idle healthy connection or opens a new one up to `maxOpen`.
+	pub fun Acquire(self) -> MemcachedClient ! MemcachedError {
+		let maxOpen = self.maxOpen
+		let acqRes: ?MemcachedClient ! MemcachedError = (*self.state).With { st =>
+			if st.closed {
+				return .Err(MemcachedError.Io("pool is closed"))
+			}
+			for st.idle.Len() > 0 {
+				if let .Some(c) = st.idle.Pop() {
+					if !c.closed {
+						st.inUse += 1
+						return .Ok(.Some(c))
+					}
+				}
+			}
+			if st.inUse >= maxOpen {
+				return .Err(MemcachedError.LimitExceeded("memcached connection pool exhausted"))
+			}
+			st.inUse += 1
+			.Ok(.None)
+		}
+		let cached: ?MemcachedClient = match acqRes {
+			.Ok(opt) => opt
+			.Err(e) => return .Err(e)
+		}
+		if let .Some(client) = cached {
+			return .Ok(client)
+		}
+		match Connect(self.addr, self.proto, self.limits) {
+			.Ok(client) => .Ok(client)
+			.Err(e) => {
+				_ = (*self.state).With { st =>
+					if st.inUse > 0 {
+						st.inUse -= 1
+					}
+					0
+				}
+				.Err(e)
+			}
+		}
+	}
+
+	/// Returns a connection to the pool (closing it if unhealthy, closed, or above `maxIdle`).
+	pub fun Release(self, client: MemcachedClient) {
+		var c = client
+		let maxIdle = self.maxIdle
+		let shouldClose = (*self.state).With { st =>
+			if st.inUse > 0 {
+				st.inUse -= 1
+			}
+			if st.closed || c.closed || st.idle.Len() >= maxIdle {
+				return true
+			}
+			st.idle.Push(c)
+			false
+		}
+		if shouldClose {
+			c.Close()
+		}
+	}
+
+	/// Fetches a batch of keys using one pooled connection.
+	pub fun GetMulti(self, keys: List[String]) -> Map[String, MemcachedItem] ! MemcachedError {
+		var c = try self.Acquire()
+		let res = c.GetMulti(keys)
+		match res {
+			.Ok(_) => self.Release(c)
+			.Err(_) => {
+				c.Close()
+				self.Release(c)
+			}
+		}
+		res
+	}
+
+	/// Returns current pool occupancy metrics.
+	pub fun Stats(self) -> PoolStats {
+		let maxIdle = self.maxIdle
+		let maxOpen = self.maxOpen
+		(*self.state).With(st => PoolStats{
+			idle: st.idle.Len()
+			inUse: st.inUse
+			maxIdle: maxIdle
+			maxOpen: maxOpen
+			closed: st.closed
+		})
+	}
+
+	/// Closes the pool and all idle connections.
+	pub fun Close(self) {
+		let toClose = (*self.state).With { st =>
+			st.closed = true
+			let list = st.idle
+			st.idle = []
+			list
+		}
+		for it in toClose {
+			var c = it
+			c.Close()
+		}
+	}
+}

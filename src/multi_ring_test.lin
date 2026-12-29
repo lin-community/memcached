@@ -1,0 +1,215 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Test
+fun TestConsistentHashRing(t: ^testing.Test) {
+	match ConsistentHashRing.New(0) {
+		.Ok(_) => t.Fail("expected error for virtualNodes=0")
+		.Err(_) => {}
+	}
+	var ring = match ConsistentHashRing.New(64) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(ring.PickNode("k1") == .None, "empty ring must return None")
+	match ring.AddNode("10.0.0.1:11211") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match ring.AddNode("10.0.0.2:11211") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match ring.AddNode("10.0.0.3:11211") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match ring.AddNode("10.0.0.1:11211") {
+		.Ok(_) => t.Fail("duplicate node must fail")
+		.Err(e) => t.Assert(e.kind == .Exists)
+	}
+	t.Equal(ring.NodeCount(), 3)
+	t.Equal(ring.VirtualNodeCount(), 192)
+
+	let keys: List[String] = []
+	var i = 0
+	for i < 60 {
+		keys.Push("user:" + i.ToString())
+		i += 1
+	}
+	let grouped = match ring.GroupKeysByNode(keys) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(grouped.Len() >= 2, "expected keys distributed across multiple nodes")
+	let before = ring.PickNode("user:7") ?? ""
+	t.Equal(before, ring.PickNode("user:7") ?? "")
+	t.Assert(ring.RemoveNode("10.0.0.2:11211"), "expected RemoveNode true")
+	t.Equal(ring.NodeCount(), 2)
+	t.Assert(!ring.RemoveNode("10.0.0.2:11211"), "second RemoveNode false")
+	// Reject invalid key in GroupKeysByNode
+	match ring.GroupKeysByNode(["bad key"]) {
+		.Ok(_) => t.Fail("expected InvalidKey for space in key")
+		.Err(e) => t.Assert(e.kind == .InvalidKey)
+	}
+}
+
+@Test
+fun TestBinarySaslPlainFrames(t: ^testing.Test) {
+	let limits = MemcachedLimits.Default()
+	let listReq = EncodeBinarySaslListMechs(7u32)
+	t.Equal(listReq.Len(), BIN_HEADER_LEN)
+	t.Equal(listReq[1], BIN_OP_SASL_LIST_MECHS)
+
+	let listRes: List[U8] = []
+	let mechsBytes = b"PLAIN CRAM-MD5"
+	EncodeBinaryHeaderInto(listRes, BinaryHeader{
+		magic: BIN_MAGIC_RES
+		opcode: BIN_OP_SASL_LIST_MECHS
+		keyLen: 0u16
+		extrasLen: 0u8
+		vbucketOrStatus: BIN_STATUS_OK
+		bodyLen: mechsBytes.Len() as U32
+		opaque: 7u32
+	})
+	listRes.AppendSlice(mechsBytes)
+	match DecodeBinarySaslListMechsResponse(listRes.AsSlice(), 7u32, limits) {
+		.Ok(opt) => match opt {
+			.Some(ms) => {
+				t.Equal(ms.Len(), 2)
+				t.Equal(ms[0], "PLAIN")
+				t.Equal(ms[1], "CRAM-MD5")
+			}
+			.None => t.Fail("expected complete SASL mech response")
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	let authReq = match EncodeBinarySaslPlainAuth("alice", "s3cr3t", 9u32) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(authReq[1], BIN_OP_SASL_AUTH)
+	t.Equal(ReadU16BE(authReq.AsSlice(), 2), 5u16)
+	t.Equal(String.FromBytes(authReq.AsSlice()[24..29]), "PLAIN")
+	t.Equal(authReq[29], 0u8)
+
+	match EncodeBinarySaslPlainAuth("ali\0ce", "pw", 1u32) {
+		.Ok(_) => t.Fail("expected rejection for NUL in username")
+		.Err(_) => {}
+	}
+	let failRes: List[U8] = []
+	EncodeBinaryHeaderInto(failRes, BinaryHeader{
+		magic: BIN_MAGIC_RES
+		opcode: BIN_OP_SASL_AUTH
+		keyLen: 0u16
+		extrasLen: 0u8
+		vbucketOrStatus: BIN_STATUS_AUTH_ERROR
+		bodyLen: 0u32
+		opaque: 9u32
+	})
+	match DecodeBinarySaslAuthResponse(failRes.AsSlice(), 9u32, limits) {
+		.Ok(_) => t.Fail("expected auth failure error")
+		.Err(e) => t.Assert(e.kind == .Protocol)
+	}
+}
+
+@Test
+fun TestTextAndBinaryMultiGetCodecs(t: ^testing.Test) {
+	let limits = MemcachedLimits.Default()
+	let req = match EncodeTextGetMulti(["k1", "k2", "k3"]) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(String.FromBytes(req.AsSlice()), "get k1 k2 k3\r\n")
+
+	let reply = b"VALUE k1 1 3\r\nabc\r\nVALUE k3 2 2\r\nxy\r\nEND\r\n"
+	match DecodeTextGetMulti(reply, limits) {
+		.Ok(opt) => match opt {
+			.Some(r) => {
+				t.Equal(r.items.Len(), 2)
+				t.Equal(r.items[0].key, "k1")
+				t.Equal(String.FromBytes(r.items[0].value.AsSlice()), "abc")
+				t.Equal(r.items[1].key, "k3")
+				t.Equal(String.FromBytes(r.items[1].value.AsSlice()), "xy")
+				t.Equal(r.consumed, reply.Len())
+			}
+			.None => t.Fail("expected complete text multi-get")
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	// Truncated reply returns None
+	match DecodeTextGetMulti(reply[0..20], limits) {
+		.Ok(opt) => t.Assert(opt == .None)
+		.Err(e) => t.Fail(e.ToString())
+	}
+	// Oversized declared payload rejected before allocation
+	match DecodeTextGetMulti(b"VALUE k1 0 999999999\r\n", limits) {
+		.Ok(_) => t.Fail("expected LimitExceeded")
+		.Err(e) => t.Assert(e.kind == .LimitExceeded)
+	}
+
+	// Binary pipelined GETQ + NOOP
+	let bKeys = ["a", "b"]
+	let bReq = match EncodeBinaryGetMulti(bKeys, 10u32, 99u32) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(bReq[1], BIN_OP_GETQ)
+
+	let bRes: List[U8] = []
+	let flagsExtra = List[U8].New()
+	AppendU32BE(flagsExtra, 7u32)
+	match EncodeBinaryFrameInto(
+		bRes,
+		BIN_MAGIC_RES,
+		BIN_OP_GETQ,
+		BIN_STATUS_OK,
+		flagsExtra.AsSlice(),
+		b"",
+		b"val-b",
+		11u32,
+		42u64,
+	) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	EncodeBinaryHeaderInto(bRes, BinaryHeader{
+		magic: BIN_MAGIC_RES
+		opcode: BIN_OP_NOOP
+		keyLen: 0u16
+		extrasLen: 0u8
+		vbucketOrStatus: BIN_STATUS_OK
+		bodyLen: 0u32
+		opaque: 99u32
+	})
+	match DecodeBinaryGetMulti(bRes.AsSlice(), bKeys, 10u32, 99u32, limits) {
+		.Ok(opt) => match opt {
+			.Some(r) => {
+				t.Equal(r.items.Len(), 1)
+				t.Equal(r.items[0].key, "b")
+				t.Equal(String.FromBytes(r.items[0].value.AsSlice()), "val-b")
+				t.Equal(r.items[0].flags, 7u32)
+				t.Equal(r.items[0].cas, 42u64)
+			}
+			.None => t.Fail("expected complete binary multi-get")
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+}
