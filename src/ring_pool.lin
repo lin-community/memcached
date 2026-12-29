@@ -465,6 +465,12 @@ pub fun DecodeBinaryGetMulti(
 	try limits.Validate()
 	let items: List[MemcachedItem] = []
 	var pos: I64 = 0
+	var totalValBytes: I64 = 0
+	let maxBatchBytes = if limits.maxValueBytes > 9223372036854775807 / 64 {
+		9223372036854775807
+	} else {
+		limits.maxValueBytes * 64
+	}
 	for true {
 		let fsOpt = try DecodeBinaryFrameSlices(buf[pos..buf.Len()], BIN_MAGIC_RES, limits)
 		let fs = match fsOpt {
@@ -508,10 +514,14 @@ pub fun DecodeBinaryGetMulti(
 			}
 		}
 		let valLen = fs.totalLen - fs.valStart
+		if valLen > maxBatchBytes - totalValBytes {
+			return .Err(MemcachedError.LimitExceeded("binary multi-get aggregate value bytes exceed batch limit"))
+		}
 		let val = List[U8].WithCapacity(valLen)
 		if valLen > 0 {
 			val.AppendSlice(buf[frameBase + fs.valStart..frameBase + fs.totalLen])
 		}
+		totalValBytes += valLen
 		items.Push(MemcachedItem{
 			key: keyStr
 			value: val

@@ -212,4 +212,46 @@ fun TestTextAndBinaryMultiGetCodecs(t: ^testing.Test) {
 		}
 		.Err(e) => t.Fail(e.ToString())
 	}
+
+	// Adversarial aggregate batch limit: 65 frames * 16 bytes > maxValueBytes (16) * 64.
+	var tightLim = MemcachedLimits.Default()
+	tightLim.maxValueBytes = 16
+	let floodBuf = List[U8].New()
+	let chunk16: List[U8] = [
+		b'a', b'a', b'a', b'a', b'a', b'a', b'a', b'a', b'a', b'a', b'a', b'a', b'a', b'a', b'a',
+		b'a',
+	]
+	let floodKeys: List[String] = []
+	var fi: I64 = 0
+	for fi < 65 {
+		floodKeys.Push("k" + fi.ToString())
+		match EncodeBinaryFrameInto(
+			floodBuf,
+			BIN_MAGIC_RES,
+			BIN_OP_GETQ,
+			BIN_STATUS_OK,
+			flagsExtra.AsSlice(),
+			b"",
+			chunk16.AsSlice(),
+			100u32 + fi as U32,
+			0u64,
+		) {
+			.Ok(_) => {}
+			.Err(e) => t.Fail(e.ToString())
+		}
+		fi += 1
+	}
+	EncodeBinaryHeaderInto(floodBuf, BinaryHeader{
+		magic: BIN_MAGIC_RES
+		opcode: BIN_OP_NOOP
+		keyLen: 0u16
+		extrasLen: 0u8
+		vbucketOrStatus: BIN_STATUS_OK
+		bodyLen: 0u32
+		opaque: 999u32
+	})
+	match DecodeBinaryGetMulti(floodBuf.AsSlice(), floodKeys, 100u32, 999u32, tightLim) {
+		.Ok(_) => t.Fail("expected LimitExceeded when aggregate binary multi-get exceeds maxBatchBytes")
+		.Err(e) => t.Assert(e.kind == .LimitExceeded, "expected LimitExceeded, got " + e.ToString())
+	}
 }
