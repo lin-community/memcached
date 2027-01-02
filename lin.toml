@@ -1,6 +1,6 @@
 [package]
 name = "memcached"
-version = "0.1.5"
+version = "0.1.6"
 lin = ">=0.22.0"
 entry = "src"
 description = "Zero-dependency pure-Lin Memcached client with Sans-IO ASCII text and binary (0x80/0x81) protocol codecs, strict key validation, and pre-allocation limits."

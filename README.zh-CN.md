@@ -8,7 +8,7 @@
 
 ## 特性
 
-- **纯 Lin 实现**：零 FFI、零 `unsafe`；Sans-IO 编解码层（`src/errors.lin`、`src/text_proto.lin`、`src/bin_proto.lin`、`src/ring_pool.lin`）可在 `wasm32-wasi` 上无告警编译，`HAS_NET` 隔离 `std.net` 客户端与 `smart-socket ^0.2.3` 传输适配器。
+- **纯 Lin 实现**：零 FFI（仅 `src/errors.lin` 中 2 处带 `// SAFETY:` 审计的 `core.mem` 切片底层操作）；Sans-IO 编解码层（`src/errors.lin`、`src/text_proto.lin`、`src/bin_proto.lin`、`src/bin_proto_decode.lin`、`src/ring_pool.lin`）可在 `wasm32-wasi` 上无告警编译，`HAS_NET` 隔离 `std.net` 客户端（`src/client.lin`、`src/pool.lin`）与 `smart-socket ^0.2.3` 传输适配器（`src/smart_socket_transport.lin`、`src/smart_socket_text_proto.lin`、`src/smart_socket_client.lin`、`src/smart_socket_client_ops.lin`）。
 - **`smart-socket` 帧协议与传输适配器（`HAS_NET`）**：提供 `MemcachedBinaryProtocol`（基于 `ReadBuffer` 的 24 字节头零拷贝 `PeekBinaryHeaderLengthField`）、`MemcachedTextProtocol`、统一 `MemcachedSocketProtocol` / `MemcachedProtocol.SocketProtocol`、`SharedBytes` 批量 multi-get（`EncodeBinaryGetMultiShared`、`EncodeTextGetMultiShared`）、`MemcachedSocketClient` / `MemcachedSocketServer` 与 TLS / `CustomTransport` 钩子（`WithTls`、`WithCustomTransport`、`WithTransportAdapter`）。
 - **双协议支持**：`MemcachedProtocol.Text` 与 `MemcachedProtocol.Binary`。
 - **严格键校验**：强制长度 `1..250` 字节，编码前拦截空白字符、CR、LF、NUL 以及全部控制字节（`< 0x21` 或 `0x7f`）。
@@ -23,7 +23,7 @@
 
 ```toml
 [dependencies]
-"lin-community/memcached" = "0.1.4"
+"lin-community/memcached" = "0.1.6"
 ```
 
 使用示例：
@@ -61,18 +61,17 @@ fun Example() -> Unit ! memcached.MemcachedError {
 
 ## Performance Baselines（性能基线）
 
-在 Apple M6（`aarch64-macos`，`Lin 0.22.0-rc.1`）下使用 `lin bench . --samples 5 --time 200ms` 实测，对比 `0.1.3` 基线与 `0.1.4`（单拷贝 24B/32B 二进制帧头+extras 打包、无 GC pin 大端读取与短切片 `BytesEqual`、`END\r\n` 快路径及零分配 `DecodeTextGetSpan` / `DecodeBinaryFrameSpan` / `DecodeBinaryGetResponseSpan`）：
+在 `aarch64-macos`（`Lin 0.22.0`）下使用 `lin bench --opt speed --time 100ms --samples 3 .` 实测 `0.1.6`（单拷贝 24B/32B 二进制帧头+extras 打包、无 GC pin 大端读取与短切片 `BytesEqual`、`END\r\n` 快路径、零分配 `DecodeTextGetSpan` / `DecodeBinaryFrameSpan` / `DecodeBinaryGetResponseSpan` 及零拷贝 `ReadBuffer` 二进制头长度探测）：
 
-| 基准测试 | `0.1.3` 中位数 | `0.1.4` 中位数 | `0.1.4` 吞吐 | `0.1.4` 分配 | 加速比 |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `BenchEncodeTextSet` | `276.3 ns` | `287.9 ns` | `848.0 MB/s` | `0 B / 0` | `0.96×` |
-| `BenchDecodeTextValue` | `764.6 ns` | `735.8 ns` | `331.8 MB/s` | `326 B / 3` | `1.04×` |
-| `BenchDecodeTextValueSpan`（零分配） | `764.6 ns`* | `305.9 ns` | `798.1 MB/s` | `0 B / 0` | `2.50×` |
-| `BenchEncodeBinarySet` | `398.4 ns` | `173.8 ns` | `1.37 GB/s` | `0 B / 0` | `2.29×` |
-| `BenchDecodeBinaryGet` | `474.8 ns` | `481.5 ns` | `507.1 MB/s` | `325 B / 3` | `0.99×` |
-| `BenchDecodeBinaryGetSpan`（零分配） | `474.8 ns`* | `138.5 ns` | `1.72 GB/s` | `0 B / 0` | `3.43×` |
-
-*\*与 `0.1.3` 同 256 字节响应的分配式解码基线对比。*
+| 基准测试 | `0.1.6` 中位数 | `0.1.6` 吞吐 | `0.1.6` 分配 |
+| --- | ---: | ---: | ---: |
+| `BenchEncodeTextSet` | `316.4 ns` | `771.5 MB/s` | `0 B / 0` |
+| `BenchDecodeTextValue` | `732.0 ns` | `333.5 MB/s` | `323 B / 3` |
+| `BenchDecodeTextValueSpan`（零分配） | `329.5 ns` | `740.8 MB/s` | `0 B / 0` |
+| `BenchEncodeBinarySet` | `149.2 ns` | `1.60 GB/s` | `0 B / 0` |
+| `BenchDecodeBinaryGet` | `501.3 ns` | `487.0 MB/s` | `325 B / 3` |
+| `BenchDecodeBinaryGetSpan`（零分配） | `146.7 ns` | `1.63 GB/s` | `0 B / 0` |
+| `BenchMemcachedBinaryProtocolDecode` | `945.8 ns` | `166.4 MB/s` | `304 B / 6` |
 
 ## Known Limitations（已知限制）
 

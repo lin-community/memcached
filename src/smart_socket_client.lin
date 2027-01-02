@@ -1,0 +1,310 @@
+//! `smart-socket` Memcached server and client lifecycle, TLS, and `CustomTransport` hooks.
+
+@file:When(BuildTarget.HAS_NET)
+
+import core.atomic
+import smart_socket
+import std.net
+import std.sync
+import std.time
+import std.tls
+
+/// Memcached server backed by `smart_socket.QuickServer[MemcachedFrame]` with optional `CustomTransport` hook.
+pub struct MemcachedSocketServer {
+	server: smart_socket.QuickServer[MemcachedFrame]
+	limits: MemcachedLimits
+}
+
+def MemcachedSocketServer {
+	/// Creates a new `MemcachedSocketServer` decoding inbound frames in `mode` (`.Binary` or `.Text`).
+	///
+	/// `handler` receives `(session, frame)` and writes replies directly via `session.WriteShared` or `session.Write`.
+	pub fun New(
+		mode: MemcachedProtocol,
+		limits: MemcachedLimits,
+		handler: (smart_socket.Session, MemcachedFrame) -> Unit,
+	) -> MemcachedSocketServer {
+		let proto = mode.SocketProtocol(BIN_MAGIC_REQ, limits)
+		let proc = smart_socket.MessageProcessor[MemcachedFrame].FromHandler(handler)
+		MemcachedSocketServer{
+			server: smart_socket.QuickServer[MemcachedFrame].New(proto, proc)
+			limits: limits
+		}
+	}
+
+	/// Installs a pluggable `CustomTransport` handshake adapter (e.g. TLS 1.3, mTLS, or custom tunnel).
+	pub fun WithTransportAdapter(
+		self,
+		handshake: (net.TcpStream) -> smart_socket.CustomTransport ! smart_socket.SocketError,
+	) -> MemcachedSocketServer {
+		MemcachedSocketServer{
+			server: self.server.WithTransportAdapter(handshake)
+			limits: self.limits
+		}
+	}
+
+	/// Binds and starts listening on `host:port` (pass `0u16` for an ephemeral port).
+	pub fun Start(var self, host: String, port: U16) -> U16 ! MemcachedError {
+		try self.limits.Validate()
+		match self.server.Listen(host, port) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(MapSocketErrorToMemcached(e))
+		}
+		match self.server.Start() {
+			.Ok(_) => .Ok(self.server.Port())
+			.Err(e) => .Err(MapSocketErrorToMemcached(e))
+		}
+	}
+
+	/// Returns the bound listening port (`0` before `Start`).
+	@NoGC
+	pub fun Port(self) -> U16 {
+		self.server.Port()
+	}
+
+	/// Shuts down the underlying `smart_socket.QuickServer`.
+	pub fun Shutdown(var self) {
+		self.server.Shutdown()
+	}
+}
+
+/// Memcached client backed by `smart-socket` supporting Binary & Text modes, `SharedBytes` multi-get
+/// batching, native `std.tls`, and pluggable `CustomTransport` hooks.
+pub struct MemcachedSocketClient {
+	proto: MemcachedProtocol
+	socketProto: smart_socket.Protocol[MemcachedFrame]
+	processor: smart_socket.MessageProcessor[MemcachedFrame]
+	opts: smart_socket.ServerOptions
+	client: smart_socket.QuickClient[MemcachedFrame]
+	customHandshake: ?((net.TcpStream) -> smart_socket.CustomTransport ! smart_socket.SocketError)
+	customWg: sync.WaitGroup
+	customNextId: atomic.I64
+	usingCustom: Bool
+	session: ?smart_socket.Session
+	rxCh: Channel[MemcachedFrame]
+	limits: MemcachedLimits
+	nextOpaque: U32
+	closed: Bool
+}
+
+fun DialTcpStream(addr: String, limits: MemcachedLimits) -> net.TcpStream ! MemcachedError {
+	let hp = try ParseHostPort(addr)
+	let addrs = match net.Resolve(hp.host) {
+		.Ok(list) => list
+		.Err(e) => return .Err(MapIoError("resolve failed", e))
+	}
+	if addrs.Len() == 0 {
+		return .Err(MemcachedError.Io("resolve returned no addresses"))
+	}
+	let timeoutMs = if limits.ioTimeoutMs > 0 {
+		limits.ioTimeoutMs
+	} else {
+		DEFAULT_IO_TIMEOUT_MS
+	}
+	let cfg = net.ConnectConfig{
+		timeout: time.Duration.FromMillis(timeoutMs)
+		noDelay: true
+		keepAlive: false
+	}
+	var lastErr = MemcachedError.Io("connect failed")
+	for ip in addrs {
+		match net.TcpStream.ConnectWith(net.SocketAddr.New(ip, hp.port), cfg) {
+			.Ok(s) => return .Ok(s)
+			.Err(e) => {
+				lastErr = MapIoError("connect failed", e)
+			}
+		}
+	}
+	.Err(lastErr)
+}
+
+def MemcachedSocketClient {
+	/// Creates a new unconnected `MemcachedSocketClient` in `proto` mode (`.Binary` or `.Text`).
+	pub fun New(proto: MemcachedProtocol, limits: MemcachedLimits) -> MemcachedSocketClient {
+		let rxCh = Channel[MemcachedFrame].New(256)
+		let socketProto = proto.SocketProtocol(BIN_MAGIC_RES, limits)
+		let proc = smart_socket.MessageProcessor[MemcachedFrame].FromHandler { _s, frame =>
+			_ = rxCh.TrySend(frame)
+		}
+		let maxRead = if limits.maxValueBytes > 1_048_576 {
+			limits.maxValueBytes + 65_536
+		} else {
+			2_097_152
+		}
+		let opts = smart_socket.ServerOptions{ readBufferBytes: 16_384; maxReadBufferBytes: maxRead }
+		MemcachedSocketClient{
+			proto: proto
+			socketProto: socketProto
+			processor: proc
+			opts: opts
+			client: smart_socket.QuickClient[MemcachedFrame].New(socketProto, proc).WithOptions(opts)
+			customHandshake: .None
+			customWg: sync.WaitGroup.New()
+			customNextId: atomic.I64.New(1)
+			usingCustom: false
+			session: .None
+			rxCh: rxCh
+			limits: limits
+			nextOpaque: 1u32
+			closed: false
+		}
+	}
+
+	/// Enables built-in TLS 1.3 (`std.tls`) on the underlying `smart_socket.QuickClient`.
+	pub fun WithTls(self, cfg: tls.Config) -> MemcachedSocketClient {
+		MemcachedSocketClient{
+			proto: self.proto
+			socketProto: self.socketProto
+			processor: self.processor
+			opts: self.opts
+			client: self.client.WithTls(cfg)
+			customHandshake: .None
+			customWg: self.customWg
+			customNextId: self.customNextId
+			usingCustom: false
+			session: self.session
+			rxCh: self.rxCh
+			limits: self.limits
+			nextOpaque: self.nextOpaque
+			closed: self.closed
+		}
+	}
+
+	/// Installs a pluggable `CustomTransport` handshake hook (e.g. external TLS, mTLS, or tunnel).
+	pub fun WithCustomTransport(
+		self,
+		handshake: (net.TcpStream) -> smart_socket.CustomTransport ! smart_socket.SocketError,
+	) -> MemcachedSocketClient {
+		MemcachedSocketClient{
+			proto: self.proto
+			socketProto: self.socketProto
+			processor: self.processor
+			opts: self.opts
+			client: self.client
+			customHandshake: .Some(handshake)
+			customWg: self.customWg
+			customNextId: self.customNextId
+			usingCustom: false
+			session: self.session
+			rxCh: self.rxCh
+			limits: self.limits
+			nextOpaque: self.nextOpaque
+			closed: self.closed
+		}
+	}
+
+	fun ConnectWithCustom(
+		var self,
+		addr: String,
+		handshake: (net.TcpStream) -> smart_socket.CustomTransport ! smart_socket.SocketError,
+	) -> Unit ! MemcachedError {
+		var tcp = try DialTcpStream(addr, self.limits)
+		let custom = match handshake(tcp) {
+			.Ok(ct) => ct
+			.Err(e) => {
+				tcp.Close()
+				return .Err(MapSocketErrorToMemcached(e))
+			}
+		}
+		let sid = self.customNextId.FetchAdd(1)
+		let opts = self.opts
+		let sp = self.socketProto
+		let proc = self.processor
+		let plugins = List[smart_socket.Plugin[MemcachedFrame]].New()
+		let sess = smart_socket.Session.New(sid, addr, true, opts, .None, .None)
+		self.session = .Some(sess)
+		self.usingCustom = true
+		self.closed = false
+		let wg = self.customWg
+		wg.Add(1)
+		_ = spawn {
+			smart_socket.RunCustomSession(sess, custom, opts, sp, plugins, proc)
+			wg.Done()
+		}
+		.Ok(.())
+	}
+
+	/// Connects to `addr` (`host:port` or `[::1]:port`) and starts the `smart-socket` session.
+	pub fun Connect(var self, addr: String) -> Unit ! MemcachedError {
+		try self.limits.Validate()
+		if let .Some(handshake) = self.customHandshake {
+			return self.ConnectWithCustom(addr, handshake)
+		}
+		match self.client.Connect(addr) {
+			.Ok(s) => {
+				self.session = .Some(s)
+				self.usingCustom = false
+				self.closed = false
+				.Ok(.())
+			}
+			.Err(e) => .Err(MapSocketErrorToMemcached(e))
+		}
+	}
+
+	fun AllocOpaque(var self) -> U32 {
+		let op = self.nextOpaque
+		self.nextOpaque = op + 1u32
+		if self.nextOpaque == 0u32 {
+			self.nextOpaque = 1u32
+		}
+		op
+	}
+
+	fun WriteSharedBytes(self, shared: smart_socket.SharedBytes) -> Unit ! MemcachedError {
+		if self.closed {
+			return .Err(MemcachedError.Io("client is closed"))
+		}
+		let sess = match self.session {
+			.Some(s) => s
+			.None => return .Err(MemcachedError.Io("client is not connected"))
+		}
+		match sess.WriteShared(shared) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(MapSocketErrorToMemcached(e))
+		}
+	}
+
+	fun RecvFrame(self) -> MemcachedFrame ! MemcachedError {
+		let waitMs = if self.limits.ioTimeoutMs > 0 {
+			self.limits.ioTimeoutMs
+		} else {
+			DEFAULT_IO_TIMEOUT_MS
+		}
+		match self.rxCh.RecvTimeoutMs(waitMs) {
+			.Ok(f) => .Ok(f)
+			.Empty => .Err(MemcachedError.Timeout("timed out waiting for memcached reply"))
+			.Closed => .Err(MemcachedError.Io("memcached receive channel closed"))
+		}
+	}
+
+	fun RecvTextFrame(self) -> MemcachedTextFrame ! MemcachedError {
+		match try self.RecvFrame() {
+			.Text(tf) => .Ok(tf)
+			.Binary(_) => .Err(MemcachedError.Protocol("unexpected binary frame in text mode"))
+		}
+	}
+
+	fun RecvBinaryFrame(self) -> BinaryFrame ! MemcachedError {
+		match try self.RecvFrame() {
+			.Binary(bf) => .Ok(bf)
+			.Text(_) => .Err(MemcachedError.Protocol("unexpected text frame in binary mode"))
+		}
+	}
+
+	/// Closes the underlying `smart-socket` session cleanly (idempotent).
+	pub fun Close(var self) {
+		if self.closed {
+			return
+		}
+		self.closed = true
+		if self.usingCustom {
+			if let .Some(s) = self.session {
+				s.Close(true)
+			}
+			self.customWg.Wait()
+		} else {
+			self.client.Close()
+		}
+		self.session = .None
+	}
+}

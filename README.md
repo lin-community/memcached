@@ -8,7 +8,7 @@ Provides Sans-IO codecs for both the **ASCII text protocol** and the **binary pr
 
 ## Features
 
-- **Pure Lin**: No FFI, no `unsafe`; Sans-IO codecs (`src/errors.lin`, `src/text_proto.lin`, `src/bin_proto.lin`, `src/ring_pool.lin`) compile cleanly on `wasm32-wasi`, while `HAS_NET` isolates both the `std.net` client (`src/client.lin`) and the `smart-socket ^0.2.3` transport adapter (`src/smart_socket_transport.lin`).
+- **Pure Lin**: No FFI (only 2 `// SAFETY:`-audited `core.mem` slice ops in `src/errors.lin`); Sans-IO codecs (`src/errors.lin`, `src/text_proto.lin`, `src/bin_proto.lin`, `src/bin_proto_decode.lin`, `src/ring_pool.lin`) compile cleanly on `wasm32-wasi`, while `HAS_NET` isolates both the `std.net` client (`src/client.lin`, `src/pool.lin`) and the `smart-socket ^0.2.3` transport adapter (`src/smart_socket_transport.lin`, `src/smart_socket_text_proto.lin`, `src/smart_socket_client.lin`, `src/smart_socket_client_ops.lin`).
 - **`smart-socket` framing & transport adapter (`HAS_NET`)**: `MemcachedBinaryProtocol` (zero-copy 24-byte header `PeekBinaryHeaderLengthField` on `ReadBuffer`), `MemcachedTextProtocol`, unified `MemcachedSocketProtocol` / `MemcachedProtocol.SocketProtocol`, `SharedBytes` multi-get batching (`EncodeBinaryGetMultiShared`, `EncodeTextGetMultiShared`), `MemcachedSocketClient` / `MemcachedSocketServer`, and TLS/`CustomTransport` hooks (`WithTls`, `WithCustomTransport`, `WithTransportAdapter`).
 - **Dual protocol support**: `MemcachedProtocol.Text` and `MemcachedProtocol.Binary`.
 - **Strict key validation**: Enforces `1..250` bytes and rejects whitespace, CR, LF, NUL, and control bytes (`< 0x21` or `0x7f`) before encoding.
@@ -23,7 +23,7 @@ Add to `lin.toml`:
 
 ```toml
 [dependencies]
-"lin-community/memcached" = "0.1.4"
+"lin-community/memcached" = "0.1.6"
 ```
 
 Example usage:
@@ -61,18 +61,17 @@ fun Example() -> Unit ! memcached.MemcachedError {
 
 ## Performance Baselines
 
-Measured with `lin bench . --samples 5 --time 200ms` on Apple M6 (`aarch64-macos`, `Lin 0.22.0-rc.1`), comparing `0.1.3` baseline against `0.1.4` (single-copy 24B/32B binary header+extras packing, zero-pin BE reads & short-slice `BytesEqual`, `END\r\n` fast path, and zero-alloc `DecodeTextGetSpan` / `DecodeBinaryFrameSpan` / `DecodeBinaryGetResponseSpan`):
+Measured with `lin bench --opt speed --time 100ms --samples 3 .` on `aarch64-macos` (`Lin 0.22.0`) for `0.1.6` (single-copy 24B/32B binary header+extras packing, zero-pin BE reads & short-slice `BytesEqual`, `END\r\n` fast path, zero-alloc `DecodeTextGetSpan` / `DecodeBinaryFrameSpan` / `DecodeBinaryGetResponseSpan`, and zero-copy `ReadBuffer` binary header length-field peeking):
 
-| Benchmark | `0.1.3` Median | `0.1.4` Median | Throughput (`0.1.4`) | Allocs (`0.1.4`) | Speedup |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `BenchEncodeTextSet` | `276.3 ns` | `287.9 ns` | `848.0 MB/s` | `0 B / 0` | `0.96×` |
-| `BenchDecodeTextValue` | `764.6 ns` | `735.8 ns` | `331.8 MB/s` | `326 B / 3` | `1.04×` |
-| `BenchDecodeTextValueSpan` (zero-alloc) | `764.6 ns`* | `305.9 ns` | `798.1 MB/s` | `0 B / 0` | `2.50×` |
-| `BenchEncodeBinarySet` | `398.4 ns` | `173.8 ns` | `1.37 GB/s` | `0 B / 0` | `2.29×` |
-| `BenchDecodeBinaryGet` | `474.8 ns` | `481.5 ns` | `507.1 MB/s` | `325 B / 3` | `0.99×` |
-| `BenchDecodeBinaryGetSpan` (zero-alloc) | `474.8 ns`* | `138.5 ns` | `1.72 GB/s` | `0 B / 0` | `3.43×` |
-
-*\*Compared against the `0.1.3` allocating decode baseline over the identical 256-byte reply.*
+| Benchmark | `0.1.6` Median | Throughput (`0.1.6`) | Allocs (`0.1.6`) |
+| --- | ---: | ---: | ---: |
+| `BenchEncodeTextSet` | `316.4 ns` | `771.5 MB/s` | `0 B / 0` |
+| `BenchDecodeTextValue` | `732.0 ns` | `333.5 MB/s` | `323 B / 3` |
+| `BenchDecodeTextValueSpan` (zero-alloc) | `329.5 ns` | `740.8 MB/s` | `0 B / 0` |
+| `BenchEncodeBinarySet` | `149.2 ns` | `1.60 GB/s` | `0 B / 0` |
+| `BenchDecodeBinaryGet` | `501.3 ns` | `487.0 MB/s` | `325 B / 3` |
+| `BenchDecodeBinaryGetSpan` (zero-alloc) | `146.7 ns` | `1.63 GB/s` | `0 B / 0` |
+| `BenchMemcachedBinaryProtocolDecode` | `945.8 ns` | `166.4 MB/s` | `304 B / 6` |
 
 ## Known Limitations
 
